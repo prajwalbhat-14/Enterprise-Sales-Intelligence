@@ -302,3 +302,129 @@ def test_local_vite_ports_are_allowed_by_cors():
 
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:5174"
+
+
+def test_snowflake_source_is_used_by_dashboard_endpoints(monkeypatch):
+    import pandas as pd
+    import app.main as main_module
+
+    sales = pd.DataFrame({
+        "order_id": ["SF-1", "SF-2"],
+        "order_date": pd.to_datetime(["2025-01-05", "2025-02-05"]),
+        "customer_id": ["sf-customer-1", "sf-customer-2"],
+        "product_id": ["sf-product-1", "sf-product-2"],
+        "product_name": ["Snowflake Widget", "Snowflake Tool"],
+        "category": ["Widgets", "Tools"],
+        "quantity": [2, 1],
+        "unit_price": [10.0, 20.0],
+        "region": ["Brazil", "Brazil"],
+        "source_sheet": ["Snowflake", "Snowflake"],
+        "revenue": [20.0, 20.0],
+        "is_return": [False, False],
+        "unit_cost": [None, None],
+        "city": ["Unknown", "Unknown"],
+    })
+    refresh_requests = []
+
+    def fake_snowflake_load(force_refresh=False):
+        refresh_requests.append(force_refresh)
+        return sales
+
+    monkeypatch.setattr(main_module, "load_sales_from_snowflake", fake_snowflake_load)
+
+    with TestClient(app) as client:
+        health = client.get("/api/health", params={"source": "snowflake"})
+        overview = client.get("/api/overview", params={"source": "snowflake"})
+        filters = client.get("/api/filters", params={"source": "snowflake"})
+        products = client.get("/api/products", params={"source": "snowflake"})
+        export = client.get("/api/export", params={"source": "snowflake"})
+        reload_response = client.post("/api/snowflake/reload")
+
+    assert health.json()["source"] == "snowflake"
+    assert health.json()["mode"] == "snowflake"
+    assert health.json()["rows"] == 2
+    assert overview.json()["revenue"] == 40
+    assert filters.json()["source"] == "snowflake"
+    assert set(filters.json()["categories"]) == {"All", "Tools", "Widgets"}
+    assert sum(product["revenue"] for product in products.json()) == 40
+    assert "Snowflake Widget" in export.text
+    assert reload_response.status_code == 200
+    assert refresh_requests[-1] is True
+
+
+def test_snowflake_source_failure_is_reported_without_local_fallback(monkeypatch):
+    import app.main as main_module
+
+    def fail_snowflake_load(force_refresh=False):
+        raise RuntimeError("Snowflake credentials are unavailable")
+
+    monkeypatch.setattr(main_module, "load_sales_from_snowflake", fail_snowflake_load)
+
+    with TestClient(app) as client:
+        snowflake_response = client.get("/api/overview", params={"source": "snowflake"})
+        local_response = client.get("/api/overview", params={"source": "local"})
+
+    assert snowflake_response.status_code == 503
+    assert "Snowflake credentials are unavailable" in snowflake_response.json()["detail"]
+    assert local_response.status_code == 200
+
+
+def test_unknown_dashboard_data_source_is_rejected():
+    with TestClient(app) as client:
+        response = client.get("/api/overview", params={"source": "unknown"})
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Source must be local or snowflake."
+
+
+def test_snowflake_loader_normalizes_raw_table_columns(monkeypatch):
+    import pandas as pd
+    import app.snowflake_service as snowflake_service
+
+    raw_sales = pd.DataFrame({
+        "ORDER_ID": ["SF-1"],
+        "ORDER_DATE": ["2025-01-05"],
+        "CUSTOMER_ID": ["sf-customer-1"],
+        "PRODUCT_ID": ["sf-product-1"],
+        "PRODUCT_NAME": ["Snowflake Widget"],
+        "CATEGORY": [None],
+        "QUANTITY": [2],
+        "UNIT_PRICE": [10.0],
+        "REGION": ["Brazil"],
+        "SOURCE_SHEET": ["Snowflake"],
+        "REVENUE": [20.0],
+        "IS_RETURN": [False],
+        "UNIT_COST": [None],
+    })
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, query):
+            assert "SALES_INTELLIGENCE.RAW.SALES_TRANSACTIONS" in query
+
+        def fetch_pandas_all(self):
+            return raw_sales
+
+    class FakeConnection:
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(snowflake_service, "_cached_sales", None)
+    monkeypatch.setattr(snowflake_service, "_cache_loaded_at", 0.0)
+    monkeypatch.setattr(snowflake_service, "get_connection", lambda: FakeConnection())
+
+    sales = snowflake_service.load_sales_from_snowflake(force_refresh=True)
+
+    assert sales.loc[0, "order_id"] == "SF-1"
+    assert sales.loc[0, "order_date"] == pd.Timestamp("2025-01-05")
+    assert sales.loc[0, "revenue"] == 20
+    assert sales.loc[0, "category"] == "Unclassified"
+    assert sales.loc[0, "city"] == "Unknown"

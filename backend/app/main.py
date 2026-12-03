@@ -10,7 +10,7 @@ from pathlib import Path
 from .data import load_sales, normalize, normalize_olist_tables, dataset_info, DATASET_NAME
 from .config import APP_MODE
 from .forecasting import compare_monthly_models
-from .snowflake_service import test_connection
+from .snowflake_service import load_sales_from_snowflake, test_connection
 
 app = FastAPI(title="Enterprise Sales Intelligence API", version="1.1.0", description="UCI Online Retail II sales analytics, customer intelligence and forecasting")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$", allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -27,8 +27,19 @@ def _quarter_bounds(quarter):
     return period.start_time.normalize(), (period + 1).start_time.normalize()
 
 
-def filtered(start=None, end=None, region=None, category=None, quarter=None):
-    x = df.copy()
+def source_dataframe(source="local"):
+    if source == "local":
+        return df
+    if source != "snowflake":
+        raise HTTPException(400, "Source must be local or snowflake.")
+    try:
+        return load_sales_from_snowflake()
+    except Exception as exc:
+        raise HTTPException(503, f"Could not load Snowflake sales data: {exc}") from exc
+
+
+def filtered(start=None, end=None, region=None, category=None, quarter=None, source="local"):
+    x = source_dataframe(source).copy()
     bounds = _quarter_bounds(quarter)
     if bounds:
         x = x[(x.order_date >= bounds[0]) & (x.order_date < bounds[1])]
@@ -90,28 +101,42 @@ def _read_upload_frames(filename, content):
 
 
 @app.get("/api/health")
-def health():
-    return {"status": "healthy", "mode": "uci_dataset" if CURRENT_DATASET_NAME == DATASET_NAME else "uploaded_dataset", "rows": len(df), "dataset": CURRENT_DATASET_NAME, "currency": "GBP"}
-
-
-def _dataset_name():
-    return "UCI Online Retail II" if "source_sheet" in df.columns else "Uploaded sales dataset"
+def health(source: str = "local"):
+    sales = source_dataframe(source)
+    if source == "snowflake":
+        mode = "snowflake"
+        dataset_name = "Snowflake sales transactions"
+    else:
+        mode = "uci_dataset" if CURRENT_DATASET_NAME == DATASET_NAME else "uploaded_dataset"
+        dataset_name = CURRENT_DATASET_NAME
+    return {
+        "status": "healthy",
+        "source": source,
+        "mode": mode,
+        "rows": len(sales),
+        "dataset": dataset_name,
+        "currency": "GBP",
+    }
 
 
 @app.get("/api/dataset-info")
-def get_dataset_info():
-    info = dataset_info(df)
-    info["dataset_name"] = CURRENT_DATASET_NAME
+def get_dataset_info(source: str = "local"):
+    sales = source_dataframe(source)
+    info = dataset_info(sales)
+    info["dataset_name"] = (
+        "Snowflake sales transactions" if source == "snowflake" else CURRENT_DATASET_NAME
+    )
     return info
 
 
 @app.get("/api/filters")
-def filters(grain: str = "month"):
+def filters(grain: str = "month", source: str = "local"):
     if grain not in {"week", "month", "quarter"}:
         raise HTTPException(400, "Grain must be week, month, or quarter.")
-    quarters = sorted(df.order_date.dt.to_period("Q").dropna().unique(), reverse=True)
+    sales = source_dataframe(source)
+    quarters = sorted(sales.order_date.dt.to_period("Q").dropna().unique(), reverse=True)
     period_frequency = {"week": "W-SUN", "month": "M", "quarter": "Q-DEC"}[grain]
-    periods = sorted(df.order_date.dt.to_period(period_frequency).dropna().unique(), reverse=True)
+    periods = sorted(sales.order_date.dt.to_period(period_frequency).dropna().unique(), reverse=True)
     period_options = []
     for period in periods:
         start = period.start_time
@@ -132,9 +157,10 @@ def filters(grain: str = "month"):
             "end": str(end.date()),
         })
     return {
-        "regions": ["All"] + sorted(df.region.dropna().astype(str).unique().tolist()),
-        "categories": ["All"] + sorted(df.category.dropna().astype(str).unique().tolist()),
+        "regions": ["All"] + sorted(sales.region.dropna().astype(str).unique().tolist()),
+        "categories": ["All"] + sorted(sales.category.dropna().astype(str).unique().tolist()),
         "grain": grain,
+        "source": source,
         "periods": period_options,
         "quarters": [{
             "value": f"{value.year}-Q{value.quarter}",
@@ -142,17 +168,17 @@ def filters(grain: str = "month"):
             "start": str(value.start_time.date()),
             "end": str(value.end_time.date()),
         } for value in quarters],
-        "min_date": str(df.order_date.min().date()),
-        "max_date": str(df.order_date.max().date()),
-        "dataset_name": CURRENT_DATASET_NAME,
+        "min_date": str(sales.order_date.min().date()),
+        "max_date": str(sales.order_date.max().date()),
+        "dataset_name": "Snowflake sales transactions" if source == "snowflake" else CURRENT_DATASET_NAME,
     }
 
 
 @app.get("/api/overview")
-def overview(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None):
-    x = filtered(start, end, region, category, quarter)
+def overview(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, source: str = "local"):
+    x = filtered(start, end, region, category, quarter, source)
     positive = x[x.quantity > 0]
-    prev = filtered((pd.to_datetime(start) - pd.Timedelta(days=(pd.to_datetime(end) - pd.to_datetime(start)).days + 1)).strftime("%Y-%m-%d") if start and end else None, start, region, category, quarter) if start and end else x.iloc[0:0]
+    prev = filtered((pd.to_datetime(start) - pd.Timedelta(days=(pd.to_datetime(end) - pd.to_datetime(start)).days + 1)).strftime("%Y-%m-%d") if start and end else None, start, region, category, quarter, source) if start and end else x.iloc[0:0]
     revenue = x.revenue.sum()
     orders = positive.order_id.nunique()
     customers = positive.customer_id.nunique()
@@ -165,10 +191,10 @@ def overview(start: str | None = None, end: str | None = None, region: str | Non
 
 
 @app.get("/api/revenue-trend")
-def revenue_trend(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, grain: str = "month", quarter: str | None = None):
+def revenue_trend(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, grain: str = "month", quarter: str | None = None, source: str = "local"):
     if grain not in {"week", "month", "quarter"}:
         raise HTTPException(400, "Grain must be week, month, or quarter.")
-    x = filtered(start, end, region, category, quarter).copy()
+    x = filtered(start, end, region, category, quarter, source).copy()
     x["sales_order_id"] = x.order_id.where(x.quantity > 0)
     freq = {"week": "W-SUN", "month": "MS", "quarter": "QE-DEC"}[grain]
     g = x.set_index("order_date").resample(freq).agg(revenue=("revenue", "sum"), orders=("sales_order_id", "nunique"), units=("quantity", "sum")).reset_index()
@@ -178,16 +204,16 @@ def revenue_trend(start: str | None = None, end: str | None = None, region: str 
 
 
 @app.get("/api/products")
-def products(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, limit: int = 10, quarter: str | None = None):
-    x = filtered(start, end, region, category, quarter).copy()
+def products(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, limit: int = 10, quarter: str | None = None, source: str = "local"):
+    x = filtered(start, end, region, category, quarter, source).copy()
     x["sales_order_id"] = x.order_id.where(x.quantity > 0)
     g = x.groupby(["product_name", "category"], dropna=False).agg(revenue=("revenue", "sum"), units=("quantity", "sum"), orders=("sales_order_id", "nunique")).reset_index().sort_values("revenue", ascending=False).head(limit)
     return [{"product": str(r.product_name), "category": str(r.category), "revenue": money(r.revenue), "units": int(r.units), "orders": int(r.orders)} for r in g.itertuples()]
 
 
 @app.get("/api/regions")
-def regions(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None):
-    x = filtered(start, end, region, category, quarter).copy()
+def regions(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, source: str = "local"):
+    x = filtered(start, end, region, category, quarter, source).copy()
     if "city" not in x.columns:
         x["city"] = "Unknown"
     x["sales_order_id"] = x.order_id.where(x.quantity > 0)
@@ -243,20 +269,20 @@ def _rfm_frame(source=None):
 
 
 @app.get("/api/rfm")
-def rfm(limit: int = 100, start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None):
-    g = _rfm_frame(filtered(start, end, region, category, quarter)).sort_values("monetary", ascending=False).head(max(1, min(limit, 100000)))
+def rfm(limit: int = 100, start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, source: str = "local"):
+    g = _rfm_frame(filtered(start, end, region, category, quarter, source)).sort_values("monetary", ascending=False).head(max(1, min(limit, 100000)))
     return [{"customer_id": str(r.customer_id), "recency_days": int(r.recency), "frequency": int(r.frequency), "monetary": money(r.monetary), "segment": r.segment} for r in g.itertuples()]
 
 
 @app.get("/api/segments")
-def segments(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None):
-    g = _rfm_frame(filtered(start, end, region, category, quarter)).groupby("segment").agg(customers=("customer_id", "count"), revenue=("monetary", "sum")).reset_index()
+def segments(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, source: str = "local"):
+    g = _rfm_frame(filtered(start, end, region, category, quarter, source)).groupby("segment").agg(customers=("customer_id", "count"), revenue=("monetary", "sum")).reset_index()
     return [{"segment": r.segment, "customers": int(r.customers), "revenue": money(r.revenue)} for r in g.itertuples()]
 
 
 @app.get("/api/categories")
-def categories(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None):
-    x = filtered(start, end, region, category, quarter).copy()
+def categories(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, source: str = "local"):
+    x = filtered(start, end, region, category, quarter, source).copy()
     x["sales_order_id"] = x.order_id.where(x.quantity > 0)
     g = x.groupby("category").agg(
         revenue=("revenue", "sum"),
@@ -268,14 +294,14 @@ def categories(start: str | None = None, end: str | None = None, region: str | N
 
 
 @app.get("/api/forecast")
-def forecast(horizon: int = 6, start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, grain: str = "month"):
+def forecast(horizon: int = 6, start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, grain: str = "month", source: str = "local"):
     if grain not in {"week", "month", "quarter"}:
         raise HTTPException(400, "Grain must be week, month, or quarter.")
     if quarter and quarter != "All":
         _, quarter_end = _quarter_bounds(quarter)
-        x = filtered(end=(quarter_end - pd.Timedelta(days=1)).strftime("%Y-%m-%d"), region=region, category=category)
+        x = filtered(end=(quarter_end - pd.Timedelta(days=1)).strftime("%Y-%m-%d"), region=region, category=category, source=source)
     else:
-        x = filtered(start, end, region, category)
+        x = filtered(start, end, region, category, source=source)
     frequency = {"week": "W-SUN", "month": "MS", "quarter": "QS-DEC"}[grain]
     x = x.set_index("order_date").resample(frequency).revenue.sum().reset_index()
     x.columns = ["ds", "y"]
@@ -304,17 +330,19 @@ def forecast_comparison(
     region: str | None = None,
     category: str | None = None,
     quarter: str | None = None,
+    source: str = "local",
 ):
     if quarter and quarter != "All":
         _, quarter_end = _quarter_bounds(quarter)
-        source = filtered(
+        sales = filtered(
             end=(quarter_end - pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
             region=region,
             category=category,
+            source=source,
         )
     else:
-        source = filtered(start, end, region, category)
-    return compare_monthly_models(source, horizon=horizon)
+        sales = filtered(start, end, region, category, source=source)
+    return compare_monthly_models(sales, horizon=horizon)
 
 
 @app.post("/api/upload")
@@ -349,11 +377,12 @@ async def upload(file: list[UploadFile] = File(...)):
 
 
 @app.get("/api/export")
-def export():
+def export(source: str = "local"):
     buf = io.StringIO()
-    df.to_csv(buf, index=False)
+    source_dataframe(source).to_csv(buf, index=False)
     buf.seek(0)
-    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=uci_online_retail_ii_sales.csv"})
+    filename = "snowflake_sales.csv" if source == "snowflake" else "local_sales.csv"
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={filename}"})
 
 
 @app.get("/api/snowflake/status")
@@ -362,3 +391,16 @@ def snowflake_status():
         return test_connection()
     except Exception as exc:
         return {"connected": False, "message": str(exc)}
+
+
+@app.post("/api/snowflake/reload")
+def snowflake_reload():
+    try:
+        sales = load_sales_from_snowflake(force_refresh=True)
+    except Exception as exc:
+        raise HTTPException(503, f"Could not reload Snowflake sales data: {exc}") from exc
+    return {
+        "message": "Snowflake sales data reloaded",
+        "rows": len(sales),
+        "dataset": "Snowflake sales transactions",
+    }

@@ -36,6 +36,9 @@ const FORECAST_MODEL_COLORS = {
   prophet: '#43c6ac',
   xgboost: '#f6b85c',
 };
+const EMPTY_DASHBOARD_DATA = {
+  overview: null, trend: [], products: [], regions: [], categories: [], segments: [], rfm: [], forecast: [], comparison: null, filters: null,
+};
 
 const TERM_HELP = {
   Revenue: 'Sales value after subtracting the value of returned items. Values are in GBP.',
@@ -155,11 +158,10 @@ function ChartTooltip({ active, payload, label, currency = false, valueType = 'a
 }
 
 function App() {
-  const [data, setData] = useState({
-    overview: null, trend: [], products: [], regions: [], categories: [], segments: [], rfm: [], forecast: [], comparison: null, filters: null,
-  });
+  const [data, setData] = useState(EMPTY_DASHBOARD_DATA);
   const [region, setRegion] = useState('All');
   const [category, setCategory] = useState('All');
+  const [dataSource, setDataSource] = useState('local');
   const [period, setPeriod] = useState('All');
   const [periodRange, setPeriodRange] = useState(null);
   const [grain, setGrain] = useState('month');
@@ -185,7 +187,7 @@ function App() {
     const request = ++requestId.current;
     setLoading(true);
     setError('');
-    const common = new URLSearchParams({ region, category });
+    const common = new URLSearchParams({ region, category, source: dataSource });
     if (periodRange) {
       common.set('start', periodRange.start);
       common.set('end', periodRange.end);
@@ -204,8 +206,8 @@ function App() {
         fetchJson(`/rfm?${common}&limit=8`),
         fetchJson(`/forecast?${common}&horizon=6&grain=${encodeURIComponent(grain)}`),
         fetchJson(`/forecast-comparison?${common}&horizon=6`),
-        fetchJson(`/filters?grain=${encodeURIComponent(grain)}`),
-        fetchJson('/health'),
+        fetchJson(`/filters?${common}&grain=${encodeURIComponent(grain)}`),
+        fetchJson(`/health?source=${encodeURIComponent(dataSource)}`),
       ]);
 
       if (request !== requestId.current) return;
@@ -218,7 +220,7 @@ function App() {
     } finally {
       if (request === requestId.current) setLoading(false);
     }
-  }, [region, category, period, periodRange, grain]);
+  }, [region, category, dataSource, period, periodRange, grain]);
 
   useEffect(() => {
     void refresh();
@@ -292,6 +294,7 @@ function App() {
 
       setRegion('All');
       setCategory('All');
+      setDataSource('local');
       setPeriod('All');
       setPeriodRange(null);
       setGrain('month');
@@ -316,6 +319,29 @@ function App() {
     setPeriodRange(null);
     setGrain('month');
     setRefreshKey(key => key + 1);
+  }
+
+  async function refreshDashboard() {
+    if (dataSource === 'snowflake') {
+      setLoading(true);
+      setError('');
+      try {
+        await fetchJson('/snowflake/reload', { method: 'POST' });
+      } catch (requestError) {
+        setError(`Could not refresh Snowflake data: ${requestError.message}`);
+        setLoading(false);
+        return;
+      }
+    }
+    setRefreshKey(key => key + 1);
+  }
+
+  function changeDataSource(event) {
+    const source = event.target.value;
+    setDataSource(source);
+    setData(EMPTY_DASHBOARD_DATA);
+    setError('');
+    setLoading(true);
   }
 
   function resetSettings() {
@@ -382,7 +408,7 @@ function App() {
           <div className="livecard">
             <div className="livehead"><span className="live-dot" /> SYSTEM STATUS</div>
             <b>{error ? 'Analytics needs attention' : 'Analytics operational'}</b>
-            <small>Data source: {mode === 'uci_dataset' ? 'UCI Online Retail II' : mode === 'snowflake' ? 'Snowflake' : 'Uploaded dataset'}</small>
+            <small>Data source: {dataSource === 'snowflake' ? 'Snowflake' : mode === 'uci_dataset' ? 'UCI Online Retail II' : 'Uploaded dataset'}</small>
           </div>
           <div className="user">
             <div className="avatar">SA</div>
@@ -399,20 +425,28 @@ function App() {
             <p className="subhead">{pageMeta[1]}</p>
           </div>
           <div className="topactions">
-            <span className={`mode ${mode === 'demo' ? 'demo' : 'cloud'}`}>
-              <span /> {mode === 'uci_dataset' ? 'UCI ONLINE RETAIL II' : mode === 'snowflake' ? 'SNOWFLAKE' : 'UPLOADED DATA'}
+            <label className="source-select">
+              <Database size={14} aria-hidden="true" />
+              <span className="sr-only">Dashboard data source</span>
+              <select value={dataSource} onChange={changeDataSource} disabled={loading || uploading} aria-label="Dashboard data source">
+                <option value="local">Local dataset</option>
+                <option value="snowflake">Snowflake</option>
+              </select>
+            </label>
+            <span className={`mode ${dataSource === 'snowflake' || mode === 'uci_dataset' ? 'cloud' : 'demo'}`}>
+              <span /> {dataSource === 'snowflake' ? 'SNOWFLAKE' : mode === 'uci_dataset' ? 'UCI ONLINE RETAIL II' : 'UPLOADED DATA'}
             </span>
             <button
               className={`iconbtn ${loading ? 'is-loading' : ''}`}
               type="button"
-              onClick={() => setRefreshKey(key => key + 1)}
+              onClick={refreshDashboard}
               disabled={loading || uploading}
               aria-label="Refresh all dashboard analysis"
               title="Refresh all dashboard analysis"
             >
               <RefreshCw size={17} />
             </button>
-            <button className="export" type="button" onClick={() => window.open(`${API}/export`, '_blank', 'noopener,noreferrer')}>
+            <button className="export" type="button" onClick={() => window.open(`${API}/export?source=${encodeURIComponent(dataSource)}`, '_blank', 'noopener,noreferrer')}>
               <Download size={15} /> Export data
             </button>
           </div>
@@ -859,7 +893,7 @@ function App() {
                 <div className="importicon"><Upload size={20} /></div>
                 <div className="importcopy">
                   <h2>Data management <InfoTip term="Data management" /></h2>
-                  <p>The active dataset is <b>{data.filters?.dataset_name || (mode === 'uci_dataset' ? 'UCI Online Retail II' : 'Uploaded sales dataset')}</b>. Upload one or more related CSV/XLSX files, or a ZIP archive. Olist order, item, product, customer and category tables are joined automatically. Missing product categories are inferred; supplied category columns are retained.</p>
+                  <p>The active dataset is <b>{data.filters?.dataset_name || (mode === 'uci_dataset' ? 'UCI Online Retail II' : 'Uploaded sales dataset')}</b>. Upload one or more related CSV/XLSX files, or a ZIP archive, to replace the Local dataset; upload switches the dashboard to Local. Olist order, item, product, customer and category tables are joined automatically. Missing product categories are inferred; supplied category columns are retained.</p>
                   {uploadMessage && <small className={`uploadmsg ${uploadMessage.type}`} role="status">{uploadMessage.text}</small>}
                 </div>
                 <label className={`uploadbtn ${uploading ? 'disabled' : ''}`}>
@@ -941,8 +975,8 @@ function App() {
   );
 }
 
-async function fetchJson(path) {
-  const response = await fetch(`${API}${path}`);
+async function fetchJson(path, options = {}) {
+  const response = await fetch(`${API}${path}`, options);
   const result = await response.json();
   if (!response.ok) throw new Error(result.detail || `API request failed (${response.status}).`);
   return result;

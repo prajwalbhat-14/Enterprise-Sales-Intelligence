@@ -70,6 +70,13 @@ html{scroll-behavior:smooth;scroll-padding-top:18px}
 .forecast-metric-charts>.panel:nth-child(3){grid-column:1/-1}
 .forecast-metric-charts .chart{height:210px}
 @media(max-width:700px){.forecast-metric-charts{grid-template-columns:1fr}.forecast-metric-charts>.panel:nth-child(3){grid-column:auto}}
+.source-select{height:34px;display:flex;align-items:center;gap:7px;padding:0 9px;border:1px solid #2c3a50;border-radius:7px;background:#131f31;color:#c6d0df}
+.source-select select{max-width:150px;border:0;outline:0;background:transparent;color:inherit;font:11px 'DM Sans';cursor:pointer}
+.source-select option{background:#131f31;color:#e8edf7}
+.source-select:focus-within{border-color:var(--accent)}
+.app[data-theme="light"] .source-select{background:#fff;border-color:#cbd5e1;color:#46556b}
+.app[data-theme="light"] .source-select option{background:#fff;color:#172033}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 .info-tip:hover .info-popover,.info-tip:focus-within .info-popover{opacity:1;visibility:visible;transform:translate(-50%,0)}
 .chart-tooltip{min-width:145px;padding:10px 12px;border:1px solid var(--tooltip-border);border-radius:9px;background:var(--tooltip-bg);box-shadow:0 8px 26px #0003;color:var(--text-strong);font:11px 'DM Sans',sans-serif}
 .chart-tooltip>strong{display:block;margin-bottom:7px;color:var(--text-strong);font-size:12px}
