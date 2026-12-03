@@ -1,0 +1,11 @@
+backend/.venv/
+backend/.env
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store
+backend/data/uci_online_retail_ii_normalized.csv
+backend/data/uci_online_retail_ii_report.json
+backend/data/archive/

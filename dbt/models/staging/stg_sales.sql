@@ -1,0 +1,19 @@
+{{ config(materialized='view') }}
+SELECT
+    ORDER_ID,
+    ORDER_DATE::DATE AS ORDER_DATE,
+    CUSTOMER_ID,
+    PRODUCT_ID,
+    PRODUCT_NAME,
+    CATEGORY,
+    QUANTITY,
+    UNIT_PRICE,
+    REGION,
+    SOURCE_SHEET,
+    IS_RETURN,
+    COALESCE(REVENUE, QUANTITY * UNIT_PRICE) AS REVENUE,
+    QUANTITY > 0 AS IS_PURCHASE
+FROM {{ source('raw', 'sales_transactions') }}
+WHERE ORDER_DATE IS NOT NULL
+  AND UNIT_PRICE > 0
+  AND QUANTITY <> 0

@@ -1,0 +1,304 @@
+from io import BytesIO
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.data import normalize
+
+
+def test_normalize_infers_missing_product_categories():
+    import pandas as pd
+
+    frame = pd.DataFrame({
+        "Invoice": ["1001", "1002", "1003"],
+        "StockCode": ["P1", "P2", "P3"],
+        "Description": ["WHITE HANGING HEART T-LIGHT HOLDER", "JUMBO BAG RED RETROSPOT", "POSTAGE"],
+        "Quantity": [1, 1, 1],
+        "InvoiceDate": ["2024-01-15", "2024-01-16", "2024-01-17"],
+        "Price": [10, 12, 2],
+        "Customer ID": [101, 102, 103],
+        "Country": ["United Kingdom", "France", "Germany"],
+    })
+
+    result = normalize(frame)
+
+    assert result.category.tolist() == [
+        "Home & Kitchen",
+        "Clothing & Bags",
+        "Shipping & Postage",
+    ]
+
+
+def test_normalize_preserves_text_customer_ids_and_common_sales_aliases():
+    import pandas as pd
+
+    frame = pd.DataFrame({
+        "InvoiceNo": ["A-1"],
+        "SKU": ["SKU-1"],
+        "Item Name": ["Desk Lamp"],
+        "Units": [2],
+        "Transaction Date": ["2024-01-15"],
+        "Sales Amount": [15],
+        "Customer": ["customer-west-1"],
+        "State": ["CA"],
+        "City": ["Sacramento"],
+    })
+
+    result = normalize(frame)
+
+    assert result.iloc[0].customer_id == "customer-west-1"
+    assert result.iloc[0].order_id == "A-1"
+    assert result.iloc[0].region == "CA"
+    assert result.iloc[0].city == "Sacramento"
+    assert result.iloc[0].revenue == 15
+
+
+def test_health_uses_bundled_dataset():
+    with TestClient(app) as client:
+        response = client.get("/api/health")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "healthy"
+    assert result["rows"] > 0
+    assert result["dataset"] == "UCI Online Retail II"
+
+
+def test_overview_returns_dataset_metrics():
+    with TestClient(app) as client:
+        response = client.get("/api/overview")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["revenue"] > 0
+    assert result["orders"] > 0
+    assert result["customers"] > 0
+    assert result["currency"] == "GBP"
+
+
+def test_revenue_trend_returns_monthly_results():
+    with TestClient(app) as client:
+        response = client.get("/api/revenue-trend")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result
+    assert all(item["period"] and item["revenue"] >= 0 for item in result)
+
+
+def test_csv_upload_refreshes_all_analysis_endpoints():
+    csv_data = (
+        "Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country\n"
+        "1001,P1,WHITE HANGING HEART T-LIGHT HOLDER,2,2024-01-15,10,101,United Kingdom\n"
+        "1002,P2,JUMBO BAG RED RETROSPOT,3,2024-02-15,12,102,France\n"
+        "1003,P1,WHITE HANGING HEART T-LIGHT HOLDER,4,2024-03-15,10,103,United Kingdom\n"
+        "1004,P3,PAPER CRAFT CARD,1,2024-04-15,20,104,Germany\n"
+        "1005,P2,JUMBO BAG RED RETROSPOT,5,2024-05-15,12,105,France\n"
+    ).encode()
+
+    with TestClient(app) as client:
+        uploaded = client.post(
+            "/api/upload",
+            files={"file": ("sample_sales.csv", csv_data, "text/csv")},
+        )
+        assert uploaded.status_code == 200
+        assert uploaded.json()["rows"] == 5
+
+        responses = {
+            "health": client.get("/api/health"),
+            "overview": client.get("/api/overview"),
+            "trend": client.get("/api/revenue-trend"),
+            "products": client.get("/api/products"),
+            "regions": client.get("/api/regions"),
+            "segments": client.get("/api/segments"),
+            "customers": client.get("/api/rfm"),
+            "forecast": client.get("/api/forecast"),
+            "forecast_comparison": client.get("/api/forecast-comparison"),
+            "filters": client.get("/api/filters"),
+            "weekly_filters": client.get("/api/filters", params={"grain": "week"}),
+            "quarterly_filters": client.get("/api/filters", params={"grain": "quarter"}),
+            "period_overview": client.get("/api/overview", params={"start": "2024-01-01", "end": "2024-03-31"}),
+            "period_trend": client.get("/api/revenue-trend", params={"start": "2024-01-01", "end": "2024-03-31"}),
+            "period_products": client.get("/api/products", params={"start": "2024-01-01", "end": "2024-03-31"}),
+            "period_regions": client.get("/api/regions", params={"start": "2024-01-01", "end": "2024-03-31"}),
+            "period_categories": client.get("/api/categories", params={"start": "2024-01-01", "end": "2024-03-31"}),
+            "period_segments": client.get("/api/segments", params={"start": "2024-01-01", "end": "2024-03-31"}),
+            "period_customers": client.get("/api/rfm", params={"start": "2024-01-01", "end": "2024-03-31"}),
+            "quarter": client.get("/api/overview", params={"quarter": "2024-Q1", "region": "United Kingdom"}),
+            "quarter_trend": client.get("/api/revenue-trend", params={"quarter": "2024-Q1", "region": "United Kingdom", "grain": "quarter"}),
+            "quarter_regions": client.get("/api/regions", params={"quarter": "2024-Q1", "region": "United Kingdom"}),
+            "quarter_segments": client.get("/api/segments", params={"quarter": "2024-Q1", "region": "United Kingdom"}),
+            "quarter_customers": client.get("/api/rfm", params={"quarter": "2024-Q1", "region": "United Kingdom"}),
+            "selected_quarter_forecast": client.get("/api/forecast", params={"quarter": "2024-Q2"}),
+            "all_quarters_forecast": client.get("/api/forecast", params={"quarter": "All"}),
+            "weekly_trend": client.get("/api/revenue-trend", params={"grain": "week"}),
+            "quarterly_trend": client.get("/api/revenue-trend", params={"grain": "quarter"}),
+            "weekly_forecast": client.get("/api/forecast", params={"grain": "week"}),
+            "quarterly_forecast": client.get("/api/forecast", params={"grain": "quarter"}),
+            "category_overview": client.get("/api/overview", params={"category": "Clothing & Bags"}),
+            "category_trend": client.get("/api/revenue-trend", params={"category": "Clothing & Bags"}),
+            "category_products": client.get("/api/products", params={"category": "Clothing & Bags"}),
+            "category_regions": client.get("/api/regions", params={"category": "Clothing & Bags"}),
+            "category_breakdown": client.get("/api/categories", params={"category": "Clothing & Bags"}),
+            "category_segments": client.get("/api/segments", params={"category": "Clothing & Bags"}),
+            "category_customers": client.get("/api/rfm", params={"category": "Clothing & Bags"}),
+            "invalid_quarter": client.get("/api/overview", params={"quarter": "2024-Q5"}),
+        }
+
+    assert all(
+        response.status_code == 200
+        for name, response in responses.items()
+        if name != "invalid_quarter"
+    )
+    assert responses["health"].json()["rows"] == 5
+    assert responses["overview"].json()["revenue"] == 176
+    assert len(responses["products"].json()) == 3
+    assert len(responses["regions"].json()) == 3
+    assert responses["segments"].json()
+    assert responses["customers"].json()
+    assert all(customer["monetary"] > 0 for customer in responses["customers"].json())
+    assert sum(segment["revenue"] for segment in responses["segments"].json()) == 176
+    assert responses["forecast_comparison"].json()["best_model"] is None
+    assert len(responses["forecast"].json()) == 6
+    assert set(responses["filters"].json()["categories"]) == {
+        "All", "Home & Kitchen", "Clothing & Bags", "Stationery & Crafts",
+    }
+    assert responses["filters"].json()["quarters"][0]["value"] == "2024-Q2"
+    assert responses["filters"].json()["periods"][0]["value"] == "2024-05"
+    assert responses["weekly_filters"].json()["grain"] == "week"
+    assert all(
+        option["start"] <= option["end"]
+        for option in responses["weekly_filters"].json()["periods"]
+    )
+    assert responses["quarterly_filters"].json()["periods"][0]["value"] == "2024-Q2"
+    assert responses["period_overview"].json()["revenue"] == 96
+    assert sum(item["revenue"] for item in responses["period_trend"].json()) == 96
+    assert sum(item["revenue"] for item in responses["period_products"].json()) == 96
+    assert sum(item["revenue"] for item in responses["period_regions"].json()) == 96
+    assert sum(item["revenue"] for item in responses["period_categories"].json()) == 96
+    assert sum(item["revenue"] for item in responses["period_segments"].json()) == 96
+    assert sum(item["monetary"] for item in responses["period_customers"].json()) == 96
+    assert responses["quarter"].json()["revenue"] == 60
+    assert responses["quarter_trend"].json() == [{
+        "period": "2024-Q1", "revenue": 60, "orders": 2, "units": 6,
+    }]
+    assert responses["quarter_regions"].json() == [{
+        "region": "United Kingdom",
+        "city": "Unknown",
+        "location": "United Kingdom",
+        "revenue": 60,
+        "orders": 2,
+        "customers": 2,
+    }]
+    assert sum(item["customers"] for item in responses["quarter_segments"].json()) == 2
+    assert len(responses["quarter_customers"].json()) == 2
+    assert len(responses["selected_quarter_forecast"].json()) == 6
+    assert responses["selected_quarter_forecast"].json()[0]["period"] == "2024-06"
+    assert len(responses["all_quarters_forecast"].json()) == 6
+    assert sum(item["revenue"] for item in responses["weekly_trend"].json()) == 176
+    assert [item["period"] for item in responses["quarterly_trend"].json()] == ["2024-Q1", "2024-Q2"]
+    assert sum(item["revenue"] for item in responses["quarterly_trend"].json()) == 176
+    assert len(responses["weekly_forecast"].json()) == 6
+    assert responses["weekly_forecast"].json()[0]["period"] == "2024-05-26"
+    assert responses["quarterly_forecast"].json() == []
+    assert responses["category_overview"].json()["revenue"] == 96
+    assert sum(item["revenue"] for item in responses["category_trend"].json()) == 96
+    assert len(responses["category_products"].json()) == 1
+    assert {item["region"] for item in responses["category_regions"].json()} == {"France"}
+    assert [item["category"] for item in responses["category_breakdown"].json()] == ["Clothing & Bags"]
+    assert sum(item["customers"] for item in responses["category_segments"].json()) == 2
+    assert len(responses["category_customers"].json()) == 2
+    assert responses["invalid_quarter"].status_code == 400
+
+
+def test_olist_related_files_upload_as_bundle_and_zip():
+    orders = (
+        "order_id,customer_id,order_status,order_purchase_timestamp\n"
+        "order-1,customer-1,delivered,2018-01-05 10:00:00\n"
+        "order-2,customer-2,canceled,2018-01-09 11:00:00\n"
+    ).encode()
+    items = (
+        "order_id,order_item_id,product_id,seller_id,price,freight_value\n"
+        "order-1,1,product-1,seller-1,10.00,2.50\n"
+        "order-2,1,product-2,seller-2,50.00,8.00\n"
+    ).encode()
+    products = (
+        "product_id,product_category_name\n"
+        "product-1,beleza_saude\n"
+        "product-2,relogios_presentes\n"
+    ).encode()
+    customers = (
+        "customer_id,customer_unique_id,customer_city,customer_state\n"
+        "customer-1,unique-1,sao paulo,SP\n"
+        "customer-2,unique-2,rio de janeiro,RJ\n"
+    ).encode()
+    translations = (
+        "product_category_name,product_category_name_english\n"
+        "beleza_saude,health_beauty\n"
+        "relogios_presentes,watches_gifts\n"
+    ).encode()
+    ignored = b"review_id,order_id,review_score\nreview-1,order-1,5\n"
+    bundle_files = [
+        ("file", ("olist_orders_dataset.csv", orders, "text/csv")),
+        ("file", ("olist_order_items_dataset.csv", items, "text/csv")),
+        ("file", ("olist_products_dataset.csv", products, "text/csv")),
+        ("file", ("olist_customers_dataset.csv", customers, "text/csv")),
+        ("file", ("product_category_name_translation.csv", translations, "text/csv")),
+        ("file", ("olist_order_reviews_dataset.csv", ignored, "text/csv")),
+    ]
+
+    with BytesIO() as zipped:
+        with ZipFile(zipped, "w", ZIP_DEFLATED) as archive:
+            archive.writestr("olist_orders_dataset.csv", orders)
+            archive.writestr("olist_order_items_dataset.csv", items)
+            archive.writestr("olist_products_dataset.csv", products)
+            archive.writestr("olist_customers_dataset.csv", customers)
+            archive.writestr("product_category_name_translation.csv", translations)
+            archive.writestr("olist_geolocation_dataset.csv", b"ignored,geolocation\n")
+        zip_data = zipped.getvalue()
+
+    with TestClient(app) as client:
+        uploaded = client.post("/api/upload", files=bundle_files)
+        assert uploaded.status_code == 200
+        assert uploaded.json()["dataset"] == "Olist e-commerce bundle"
+        assert uploaded.json()["rows"] == 1
+
+        overview = client.get("/api/overview").json()
+        regions = client.get("/api/regions").json()
+        categories = client.get("/api/categories").json()
+        filters = client.get("/api/filters").json()
+        assert overview["revenue"] == 10
+        assert overview["orders"] == 1
+        assert overview["customers"] == 1
+        assert regions == [{
+            "region": "SP",
+            "city": "sao paulo",
+            "location": "Sao Paulo, SP",
+            "revenue": 10,
+            "orders": 1,
+            "customers": 1,
+        }]
+        assert categories[0]["category"] == "Health Beauty"
+        assert "Health Beauty" in filters["categories"]
+
+        zipped_upload = client.post(
+            "/api/upload",
+            files={"file": ("olist_bundle.zip", zip_data, "application/zip")},
+        )
+        assert zipped_upload.status_code == 200
+        assert zipped_upload.json()["rows"] == 1
+
+
+def test_local_vite_ports_are_allowed_by_cors():
+    with TestClient(app) as client:
+        response = client.options(
+            "/api/health",
+            headers={
+                "Origin": "http://127.0.0.1:5174",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:5174"
