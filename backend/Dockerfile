@@ -6,9 +6,9 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
-COPY data/uci_online_retail_ii_normalized.csv ./data/uci_online_retail_ii_normalized.csv
-COPY data/sales_intelligence.duckdb ./data/sales_intelligence.duckdb
-COPY data/uci_online_retail_ii_report.json ./data/uci_online_retail_ii_report.json
+COPY data/online_retail_II.xlsx ./data/online_retail_II.xlsx
+RUN python -c "from app.data import load_sales; load_sales(); from app.duckdb_service import duckdb_service; duckdb_service.ensure_initialized()" \
+    && rm data/online_retail_II.xlsx
 
 EXPOSE 80
 

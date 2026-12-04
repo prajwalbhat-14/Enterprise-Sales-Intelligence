@@ -73,6 +73,7 @@ Before deploying this flow:
 3. Redeploy after connecting the store so Vercel provides `BLOB_STORE_ID` and `VERCEL_OIDC_TOKEN` to the Node upload service and Python backend.
 
 The app uses Vercel OIDC credentials and does not require a static Blob read-write token. Existing local CSV/XLSX/ZIP uploads are unchanged.
+The Vercel backend image builds its normalized dataset and DuckDB database from the tracked UCI workbook; generated local cache files are not required in Git.
 
 ## Main capabilities
 
