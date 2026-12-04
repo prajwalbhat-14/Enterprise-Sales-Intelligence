@@ -16,7 +16,7 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-export default async function handler(request) {
+export async function POST(request) {
   if (request.method !== 'POST') {
     return jsonResponse({ detail: 'Method not allowed.' }, 405);
   }
