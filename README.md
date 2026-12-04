@@ -72,7 +72,7 @@ Before deploying this flow:
 2. Keep Vercel Deployment Protection enabled for the deployment. The short-lived upload-URL endpoint relies on that protection to authenticate users; do not make the endpoint public without adding application-level authentication.
 3. Redeploy after connecting the store so Vercel provides `BLOB_STORE_ID` and `VERCEL_OIDC_TOKEN` to the Node upload service and Python backend.
 
-The app uses Vercel OIDC credentials and does not require a static Blob read-write token. Existing local CSV/XLSX/ZIP uploads are unchanged.
+Vercel supplies a server-only Blob read-write token to the production and preview services. The token is used to issue short-lived, path- and size-limited upload URLs and to stream/delete temporary files; it is never sent to the browser. Existing local CSV/XLSX/ZIP uploads are unchanged.
 The Vercel backend image builds its normalized dataset and DuckDB database from the tracked UCI workbook; generated local cache files are not required in Git.
 
 ## Main capabilities
