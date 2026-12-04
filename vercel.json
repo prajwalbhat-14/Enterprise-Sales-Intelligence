@@ -8,7 +8,6 @@
     },
     "blob-upload": {
       "root": "blob-upload",
-      "runtime": "nodejs24.x",
       "entrypoint": "api/blob-upload.js"
     },
     "frontend": {
