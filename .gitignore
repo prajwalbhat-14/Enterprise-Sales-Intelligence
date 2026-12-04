@@ -10,3 +10,6 @@ __pycache__/
 backend/data/uci_online_retail_ii_normalized.csv
 backend/data/uci_online_retail_ii_report.json
 backend/data/archive/
+
+.vercel
+.env*

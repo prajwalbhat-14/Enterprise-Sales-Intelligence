@@ -13,7 +13,8 @@ import {
 } from 'recharts';
 import './style.css';
 
-const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api';
+const API = import.meta.env.VITE_API_URL
+  || (import.meta.env.DEV ? 'http://127.0.0.1:8000/api' : '/api');
 const SETTINGS_KEY = 'northstar-dashboard';
 const formatNumber = value => new Intl.NumberFormat('en-US', {
   notation: 'compact',
@@ -161,7 +162,10 @@ function App() {
   const [data, setData] = useState(EMPTY_DASHBOARD_DATA);
   const [region, setRegion] = useState('All');
   const [category, setCategory] = useState('All');
-  const [dataSource, setDataSource] = useState(() => readSetting('source', ['local', 'duckdb', 'snowflake'], 'local'));
+  const [dataSource, setDataSource] = useState(() => {
+    const savedSource = readSetting('source', ['local', 'duckdb', 'snowflake'], import.meta.env.PROD ? 'duckdb' : 'local');
+    return import.meta.env.PROD && savedSource === 'local' ? 'duckdb' : savedSource;
+  });
   const [period, setPeriod] = useState('All');
   const [periodRange, setPeriodRange] = useState(null);
   const [grain, setGrain] = useState('month');
@@ -999,8 +1003,19 @@ function App() {
 
 async function fetchJson(path, options = {}) {
   const response = await fetch(`${API}${path}`, options);
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.detail || `API request failed (${response.status}).`);
+  const body = await response.text();
+  let result = null;
+  if (body) {
+    try {
+      result = JSON.parse(body);
+    } catch {
+      const message = body.trim().slice(0, 200) || response.statusText;
+      throw new Error(response.ok
+        ? `API returned an invalid response: ${message}`
+        : `API request failed (${response.status}): ${message}`);
+    }
+  }
+  if (!response.ok) throw new Error((result && result.detail) || `API request failed (${response.status}).`);
   return result;
 }
 

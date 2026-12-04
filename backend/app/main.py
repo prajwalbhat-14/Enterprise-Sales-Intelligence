@@ -11,9 +11,7 @@ import zipfile
 from pathlib import Path
 from .data import load_sales, normalize, normalize_olist_tables, dataset_info, DATASET_NAME
 from .config import APP_MODE
-from .forecasting import compare_monthly_models
 from .duckdb_service import duckdb_service
-from .snowflake_service import load_sales_from_snowflake, test_connection
 
 @asynccontextmanager
 async def lifespan(_app):
@@ -23,8 +21,15 @@ async def lifespan(_app):
 
 app = FastAPI(title="Enterprise Sales Intelligence API", version="1.1.0", description="UCI Online Retail II sales analytics, customer intelligence and forecasting", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$", allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
-df = load_sales()
+df: pd.DataFrame | None = None
 CURRENT_DATASET_NAME = DATASET_NAME
+
+
+def local_sales():
+    global df
+    if df is None:
+        df = load_sales()
+    return df
 
 
 def _quarter_bounds(quarter):
@@ -38,7 +43,7 @@ def _quarter_bounds(quarter):
 
 def source_dataframe(source="local"):
     if source == "local":
-        return df
+        return local_sales()
     if source == "duckdb":
         try:
             return duckdb_service.sales()
@@ -47,6 +52,8 @@ def source_dataframe(source="local"):
     if source != "snowflake":
         raise HTTPException(400, "Source must be local, duckdb, or snowflake.")
     try:
+        from .snowflake_service import load_sales_from_snowflake
+
         return load_sales_from_snowflake()
     except Exception as exc:
         raise HTTPException(503, f"Could not load Snowflake sales data: {exc}") from exc
@@ -497,7 +504,7 @@ def regions(start: str | None = None, end: str | None = None, region: str | None
 
 
 def _rfm_frame(source=None):
-    source = df if source is None else source
+    source = local_sales() if source is None else source
     purchases = source[source.quantity > 0].copy()
     if purchases.empty:
         return pd.DataFrame(columns=["customer_id", "recency", "frequency", "monetary", "segment"])
@@ -676,6 +683,8 @@ def forecast_comparison(
         )
     else:
         sales = filtered(start, end, region, category, quarter, source=source)
+    from .forecasting import compare_monthly_models
+
     return compare_monthly_models(sales, horizon=horizon)
 
 
@@ -726,6 +735,8 @@ def export(source: str = "local"):
 @app.get("/api/snowflake/status")
 def snowflake_status():
     try:
+        from .snowflake_service import test_connection
+
         return test_connection()
     except Exception as exc:
         return {"connected": False, "message": str(exc)}
@@ -734,6 +745,8 @@ def snowflake_status():
 @app.post("/api/snowflake/reload")
 def snowflake_reload():
     try:
+        from .snowflake_service import load_sales_from_snowflake
+
         sales = load_sales_from_snowflake(force_refresh=True)
     except Exception as exc:
         raise HTTPException(503, f"Could not reload Snowflake sales data: {exc}") from exc
