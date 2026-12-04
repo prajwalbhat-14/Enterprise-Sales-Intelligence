@@ -62,6 +62,18 @@ The launcher creates the backend virtual environment, installs dependencies, sta
 
 The normalized CSV cache is generated locally on first launch and makes subsequent startups faster. Creating it from the original Excel workbook can take several minutes.
 
+## Large uploads on Vercel
+
+Local development continues to upload files directly to FastAPI. In production, the browser uploads files directly to a **private Vercel Blob store**, then the backend streams them for import. This avoids Vercel's request-body limit; uploads are limited to 256 MiB per batch and temporary blobs are deleted after import (with a one-day expiry as a fallback).
+
+Before deploying this flow:
+
+1. In the Vercel project, create or connect a Blob store with **Private** access for Production and Preview.
+2. Keep Vercel Deployment Protection enabled for the deployment. The short-lived upload-URL endpoint relies on that protection to authenticate users; do not make the endpoint public without adding application-level authentication.
+3. Redeploy after connecting the store so Vercel provides `BLOB_STORE_ID` and `VERCEL_OIDC_TOKEN` to the Node upload service and Python backend.
+
+The app uses Vercel OIDC credentials and does not require a static Blob read-write token. Existing local CSV/XLSX/ZIP uploads are unchanged.
+
 ## Main capabilities
 
 - Executive revenue, orders, customer and average order value KPIs

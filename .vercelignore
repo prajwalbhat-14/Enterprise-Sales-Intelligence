@@ -10,3 +10,4 @@ backend/data/archive/
 backend/data/online_retail_II.xlsx
 frontend/node_modules/
 frontend/dist/
+blob-upload/node_modules/

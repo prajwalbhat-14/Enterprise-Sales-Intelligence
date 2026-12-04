@@ -6,12 +6,23 @@
       "runtime": "container",
       "entrypoint": "Dockerfile"
     },
+    "blob-upload": {
+      "root": "blob-upload",
+      "runtime": "nodejs24.x",
+      "entrypoint": "api/blob-upload.js"
+    },
     "frontend": {
       "root": "frontend",
       "framework": "vite"
     }
   },
   "rewrites": [
+    {
+      "source": "/api/blob-upload",
+      "destination": {
+        "service": "blob-upload"
+      }
+    },
     {
       "source": "/api/(.*)",
       "destination": {

@@ -19,3 +19,4 @@ python-dotenv==1.2.4
 snowflake-connector-python[pandas]==5.2.0; python_version >= "3.11"
 snowflake-connector-python[pandas]==4.8.0; python_version < "3.11"
 duckdb>=1.4.5,<3
+vercel-blob==0.5.0

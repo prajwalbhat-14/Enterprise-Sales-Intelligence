@@ -3,6 +3,7 @@ backend/.env
 backend/data/sales_intelligence.duckdb
 frontend/node_modules/
 frontend/dist/
+blob-upload/node_modules/
 __pycache__/
 .pytest_cache/
 *.pyc

@@ -15,6 +15,8 @@ import './style.css';
 
 const API = import.meta.env.VITE_API_URL
   || (import.meta.env.DEV ? 'http://127.0.0.1:8000/api' : '/api');
+const MAX_UPLOAD_BATCH_BYTES = 256 * 1024 * 1024;
+const MAX_UPLOAD_FILES = 20;
 const SETTINGS_KEY = 'northstar-dashboard';
 const formatNumber = value => new Intl.NumberFormat('en-US', {
   notation: 'compact',
@@ -289,8 +291,17 @@ function App() {
     const input = event.currentTarget;
     const files = Array.from(input.files || []);
     if (!files.length) return;
+    if (import.meta.env.PROD && files.length > MAX_UPLOAD_FILES) {
+      setUploadMessage({ type: 'error', text: `Upload no more than ${MAX_UPLOAD_FILES} files at once.` });
+      input.value = '';
+      return;
+    }
+    if (import.meta.env.PROD && files.reduce((total, file) => total + file.size, 0) > MAX_UPLOAD_BATCH_BYTES) {
+      setUploadMessage({ type: 'error', text: 'The combined upload size cannot exceed 256 MiB.' });
+      input.value = '';
+      return;
+    }
 
-    requestId.current += 1;
     setUploading(true);
     setUploadMessage(null);
     setError('');
@@ -298,10 +309,38 @@ function App() {
     files.forEach(file => form.append('file', file));
 
     try {
-      const response = await fetch(`${API}/upload`, { method: 'POST', body: form });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.detail || 'Upload failed.');
+      let result;
+      if (import.meta.env.PROD) {
+        const blobFiles = [];
+        for (const file of files) {
+          const filename = file.name.replace(/[\\/]/g, '_');
+          const pathname = `uploads/${crypto.randomUUID()}/${filename}`;
+          const signedUpload = await fetchJson('/blob-upload', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pathname }),
+          });
+          const blobResponse = await fetch(signedUpload.url, {
+            method: 'PUT',
+            headers: { 'Content-Type': signedUpload.contentType },
+            body: file,
+          });
+          if (!blobResponse.ok) {
+            const message = (await blobResponse.text()).trim().slice(0, 200);
+            throw new Error(`Private Blob upload failed (${blobResponse.status}): ${message || blobResponse.statusText}`);
+          }
+          blobFiles.push({ pathname, filename });
+        }
+        result = await fetchJson('/upload-from-blob', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ files: blobFiles }),
+        });
+      } else {
+        result = await fetchJson('/upload', { method: 'POST', body: form });
+      }
 
+      requestId.current += 1;
       setRegion('All');
       setCategory('All');
       setDataSource('local');
@@ -315,7 +354,6 @@ function App() {
       setRefreshKey(key => key + 1);
     } catch (uploadError) {
       setUploadMessage({ type: 'error', text: uploadError.message });
-      setRefreshKey(key => key + 1);
     } finally {
       setUploading(false);
       input.value = '';

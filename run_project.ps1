@@ -44,8 +44,8 @@ Write-Host "[4/5] Starting FastAPI backend at http://127.0.0.1:8000 ..." -Foregr
 $BackendCmd = "Set-Location '$Backend'; & '$Python' -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload"
 Start-Process powershell -ArgumentList @("-NoExit","-ExecutionPolicy","Bypass","-Command",$BackendCmd) -WindowStyle Normal
 $Ready = $false
-for ($i=0; $i -lt 300; $i++) { if ($i % 15 -eq 0) { Write-Host ("Waiting for dataset load/API startup... ({0}/300 sec)" -f $i) -ForegroundColor DarkYellow }; Start-Sleep -Seconds 1; try { $null = Invoke-RestMethod "http://127.0.0.1:8000/api/health" -TimeoutSec 2; $Ready=$true; break } catch {} }
-if (-not $Ready) { throw "Backend did not become ready within 300 seconds. The first UCI workbook import can be slow; check the backend PowerShell window for errors." }
+for ($i=0; $i -lt 300; $i++) { if ($i % 15 -eq 0) { Write-Host ("Waiting for backend API startup... ({0}/300 sec)" -f $i) -ForegroundColor DarkYellow }; Start-Sleep -Seconds 1; try { $null = Invoke-RestMethod "http://127.0.0.1:8000/api/ready" -TimeoutSec 2; $Ready=$true; break } catch {} }
+if (-not $Ready) { throw "Backend did not become ready within 300 seconds. Check the backend PowerShell window for startup errors." }
 Write-Host "[5/5] Starting React frontend at http://127.0.0.1:5173 ..." -ForegroundColor Yellow
 $FrontendCmd = "Set-Location '$Frontend'; npm run dev -- --host 127.0.0.1"
 Start-Process powershell -ArgumentList @("-NoExit","-ExecutionPolicy","Bypass","-Command",$FrontendCmd) -WindowStyle Normal

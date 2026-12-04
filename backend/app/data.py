@@ -45,8 +45,12 @@ def _fill_missing_categories(frame: pd.DataFrame) -> pd.DataFrame:
         frame["category"] = pd.NA
     category = frame["category"].fillna("").astype(str).str.strip()
     missing = category.str.casefold().isin({"", "unclassified", "not provided"})
-    inferred = frame["product_name"].map(infer_product_category)
-    frame["category"] = category.where(~missing, inferred)
+    if missing.any():
+        missing_names = frame.loc[missing, "product_name"]
+        unique_names = missing_names.drop_duplicates()
+        inferred_by_name = dict(zip(unique_names, unique_names.map(infer_product_category)))
+        category.loc[missing] = missing_names.map(inferred_by_name)
+    frame["category"] = category
     return frame
 
 

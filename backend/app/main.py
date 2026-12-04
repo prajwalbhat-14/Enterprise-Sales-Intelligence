@@ -1,14 +1,18 @@
 from contextlib import asynccontextmanager
+from threading import Lock
+import logging
+from tempfile import TemporaryDirectory
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 import pandas as pd
 import numpy as np
 import io
 import re
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from .data import load_sales, normalize, normalize_olist_tables, dataset_info, DATASET_NAME
 from .config import APP_MODE
 from .duckdb_service import duckdb_service
@@ -23,12 +27,18 @@ app = FastAPI(title="Enterprise Sales Intelligence API", version="1.1.0", descri
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$", allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 df: pd.DataFrame | None = None
 CURRENT_DATASET_NAME = DATASET_NAME
+_LOCAL_SALES_LOCK = Lock()
+_LOGGER = logging.getLogger(__name__)
+_MAX_BLOB_UPLOAD_BYTES = 256 * 1024 * 1024
+_MAX_BLOB_UPLOAD_FILES = 20
 
 
 def local_sales():
     global df
     if df is None:
-        df = load_sales()
+        with _LOCAL_SALES_LOCK:
+            if df is None:
+                df = load_sales()
     return df
 
 
@@ -90,7 +100,7 @@ def _duckdb_query(sql, start=None, end=None, region=None, category=None, quarter
 
 
 def filtered(start=None, end=None, region=None, category=None, quarter=None, source="local"):
-    x = source_dataframe(source).copy()
+    x = source_dataframe(source)
     bounds = _quarter_bounds(quarter)
     if bounds:
         x = x[(x.order_date >= bounds[0]) & (x.order_date < bounds[1])]
@@ -122,10 +132,12 @@ def _is_auxiliary_olist_file(filename):
 
 
 def _read_csv(content):
+    source = content if isinstance(content, Path) else io.BytesIO(content)
     try:
-        return pd.read_csv(io.BytesIO(content), encoding="utf-8-sig")
+        return pd.read_csv(source, encoding="utf-8-sig")
     except UnicodeDecodeError:
-        return pd.read_csv(io.BytesIO(content), encoding="cp1252")
+        source = content if isinstance(content, Path) else io.BytesIO(content)
+        return pd.read_csv(source, encoding="cp1252")
 
 
 def _read_upload_frames(filename, content):
@@ -133,11 +145,13 @@ def _read_upload_frames(filename, content):
     if suffix == ".csv":
         return [(filename, _read_csv(content))]
     if suffix in {".xlsx", ".xls"}:
-        sheets = pd.read_excel(io.BytesIO(content), sheet_name=None)
+        source = content if isinstance(content, Path) else io.BytesIO(content)
+        sheets = pd.read_excel(source, sheet_name=None)
         return [(f"{filename} {sheet}", frame) for sheet, frame in sheets.items()]
     if suffix == ".zip":
         frames = []
-        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        source = content if isinstance(content, Path) else io.BytesIO(content)
+        with zipfile.ZipFile(source) as archive:
             for entry in archive.infolist():
                 member_name = entry.filename.replace("\\", "/")
                 if entry.is_dir() or _is_auxiliary_olist_file(member_name):
@@ -149,6 +163,41 @@ def _read_upload_frames(filename, content):
                 frames.extend(_read_upload_frames(member_name, member_content))
         return frames
     raise ValueError("Upload CSV, Excel, or ZIP files containing sales data.")
+
+
+class BlobUploadFile(BaseModel):
+    pathname: str
+    filename: str
+
+
+class BlobUploadRequest(BaseModel):
+    files: list[BlobUploadFile]
+
+
+def _process_upload_frames(upload_names, frames):
+    global df, CURRENT_DATASET_NAME
+    if not frames:
+        raise ValueError("No sales data was found. For the Olist dataset, upload its orders and order-items files together.")
+    incoming = normalize_olist_tables(frames)
+    if incoming is None:
+        incoming = pd.concat(
+            [normalize(frame, source_sheet=source) for source, frame in frames],
+            ignore_index=True,
+        )
+    if incoming.empty:
+        raise ValueError("No usable sales rows found. Check the sales date, customer, product, quantity, and price columns.")
+    with _LOCAL_SALES_LOCK:
+        df = incoming
+        is_olist_bundle = df.source_sheet.eq("Olist e-commerce bundle").any()
+        CURRENT_DATASET_NAME = "Olist e-commerce bundle" if is_olist_bundle else (
+            upload_names[0] if len(upload_names) == 1 else f"{len(upload_names)} uploaded sales files"
+        )
+        return {
+            "message": "Dataset loaded successfully",
+            "rows": len(df),
+            "customers": int(df.customer_id.nunique()),
+            "dataset": CURRENT_DATASET_NAME,
+        }
 
 
 @app.get("/api/health")
@@ -184,6 +233,11 @@ def health(source: str = "local"):
         "dataset": dataset_name,
         "currency": "GBP",
     }
+
+
+@app.get("/api/ready")
+def ready():
+    return {"status": "ready"}
 
 
 @app.get("/api/dataset-info")
@@ -690,7 +744,6 @@ def forecast_comparison(
 
 @app.post("/api/upload")
 async def upload(file: list[UploadFile] = File(...)):
-    global df, CURRENT_DATASET_NAME
     try:
         upload_names = [uploaded.filename or "Uploaded sales dataset" for uploaded in file]
         frames = []
@@ -699,24 +752,85 @@ async def upload(file: list[UploadFile] = File(...)):
             if _is_auxiliary_olist_file(filename):
                 continue
             frames.extend(_read_upload_frames(filename, await uploaded.read()))
-        if not frames:
-            raise ValueError("No sales data was found. For the Olist dataset, upload its orders and order-items files together.")
-        incoming = normalize_olist_tables(frames)
-        if incoming is None:
-            incoming = pd.concat(
-                [normalize(frame, source_sheet=source) for source, frame in frames],
-                ignore_index=True,
-            )
-        if incoming.empty:
-            raise ValueError("No usable sales rows found. Check the sales date, customer, product, quantity, and price columns.")
-        df = incoming
-        is_olist_bundle = df.source_sheet.eq("Olist e-commerce bundle").any()
-        CURRENT_DATASET_NAME = "Olist e-commerce bundle" if is_olist_bundle else (
-            upload_names[0] if len(upload_names) == 1 else f"{len(upload_names)} uploaded sales files"
-        )
-        return {"message": "Dataset loaded successfully", "rows": len(df), "customers": int(df.customer_id.nunique()), "dataset": CURRENT_DATASET_NAME}
+        return _process_upload_frames(upload_names, frames)
     except Exception as exc:
         raise HTTPException(400, str(exc))
+
+
+@app.post("/api/upload-from-blob")
+async def upload_from_blob(request: BlobUploadRequest):
+    if not request.files:
+        raise HTTPException(400, "Upload at least one file.")
+    if len(request.files) > _MAX_BLOB_UPLOAD_FILES:
+        raise HTTPException(413, f"Upload no more than {_MAX_BLOB_UPLOAD_FILES} files at once.")
+
+    upload_names = []
+    for item in request.files:
+        filename = PurePosixPath(item.filename.replace("\\", "/")).name
+        parts = item.pathname.split("/")
+        if (
+            not filename
+            or len(parts) != 3
+            or parts[0] != "uploads"
+            or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", parts[1], re.IGNORECASE) is None
+            or parts[2] != filename
+        ):
+            raise HTTPException(400, "Invalid temporary upload path or filename.")
+        if Path(filename).suffix.lower() not in {".csv", ".xlsx", ".xls", ".zip"}:
+            raise HTTPException(400, "Upload CSV, Excel, or ZIP files containing sales data.")
+        upload_names.append(filename)
+
+    try:
+        from vercel import blob
+    except ImportError as exc:
+        raise HTTPException(503, "Vercel Blob support is not installed on this backend.") from exc
+
+    with TemporaryDirectory() as temp_dir:
+        frames = []
+        total_bytes = 0
+        try:
+            for item in request.files:
+                try:
+                    metadata = await blob.head_blob(item.pathname)
+                except blob.BlobNotFoundError as exc:
+                    raise HTTPException(404, "A temporary uploaded file could not be found.") from exc
+                total_bytes += metadata.size
+                if total_bytes > _MAX_BLOB_UPLOAD_BYTES:
+                    raise HTTPException(413, "The combined upload size exceeds 256 MiB.")
+
+            downloaded_bytes = 0
+            for index, item in enumerate(request.files):
+                filename = upload_names[index]
+                if _is_auxiliary_olist_file(filename):
+                    continue
+                target = Path(temp_dir) / f"{index}{Path(filename).suffix.lower()}"
+                try:
+                    async with blob.stream_blob(item.pathname, access="private") as download:
+                        if download.metadata.size and download.metadata.size > _MAX_BLOB_UPLOAD_BYTES:
+                            raise HTTPException(413, "An uploaded file exceeds 256 MiB.")
+                        with target.open("wb") as output:
+                            async for chunk in download:
+                                downloaded_bytes += len(chunk)
+                                if downloaded_bytes > _MAX_BLOB_UPLOAD_BYTES:
+                                    raise HTTPException(413, "The combined upload size exceeds 256 MiB.")
+                                output.write(chunk)
+                except blob.BlobNotFoundError as exc:
+                    raise HTTPException(404, "A temporary uploaded file could not be found.") from exc
+                frames.extend(_read_upload_frames(filename, target))
+
+            try:
+                return _process_upload_frames(upload_names, frames)
+            except (ValueError, zipfile.BadZipFile, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+                raise HTTPException(400, str(exc)) from exc
+        except blob.BlobCredentialsError as exc:
+            raise HTTPException(503, "Private Vercel Blob storage is not connected to this deployment.") from exc
+        except blob.BlobError as exc:
+            raise HTTPException(502, f"Could not retrieve the uploaded file from private Blob storage: {exc}") from exc
+        finally:
+            try:
+                await blob.delete_blob([item.pathname for item in request.files])
+            except blob.BlobError:
+                _LOGGER.exception("Could not delete temporary Vercel Blob uploads after import.")
 
 
 @app.get("/api/export")

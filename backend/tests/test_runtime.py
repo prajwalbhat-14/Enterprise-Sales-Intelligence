@@ -1,10 +1,60 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from io import BytesIO
+from threading import Barrier
+import sys
+import time
+from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from fastapi.testclient import TestClient
 
+from app import main as main_module
+from app import data as data_module
 from app.main import app
 from app.data import normalize
+
+
+def test_missing_categories_are_inferred_once_per_unique_product(monkeypatch):
+    import pandas as pd
+
+    frame = pd.DataFrame({
+        "product_name": ["Desk lamp", "Desk lamp", "Puzzle", "Puzzle"],
+        "category": ["", None, "Provided", "unclassified"],
+    })
+    inferred_names = []
+
+    def infer(name):
+        inferred_names.append(name)
+        return f"Category: {name}"
+
+    monkeypatch.setattr(data_module, "infer_product_category", infer)
+
+    result = data_module._fill_missing_categories(frame)
+
+    assert inferred_names == ["Desk lamp", "Puzzle"]
+    assert result.category.tolist() == [
+        "Category: Desk lamp",
+        "Category: Desk lamp",
+        "Provided",
+        "Category: Puzzle",
+    ]
+
+
+def test_categories_already_present_skip_inference(monkeypatch):
+    import pandas as pd
+
+    def fail_if_inferred(_name):
+        raise AssertionError("Existing categories must not be re-inferred.")
+
+    monkeypatch.setattr(data_module, "infer_product_category", fail_if_inferred)
+
+    result = data_module._fill_missing_categories(pd.DataFrame({
+        "product_name": ["Desk lamp"],
+        "category": ["Supplied category"],
+    }))
+
+    assert result.category.tolist() == ["Supplied category"]
 
 
 def test_normalize_infers_missing_product_categories():
@@ -63,6 +113,52 @@ def test_health_uses_bundled_dataset():
     assert result["status"] == "healthy"
     assert result["rows"] > 0
     assert result["dataset"] == "UCI Online Retail II"
+
+
+def test_ready_does_not_load_the_sales_dataset(monkeypatch):
+    def fail_if_loaded():
+        raise AssertionError("Readiness must not load sales data.")
+
+    monkeypatch.setattr(main_module, "load_sales", fail_if_loaded)
+
+    with TestClient(app) as client:
+        response = client.get("/api/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+
+
+def test_local_sales_loads_once_for_concurrent_requests(monkeypatch):
+    barrier = Barrier(8)
+    calls = []
+    sales = object()
+
+    def load_once():
+        calls.append(True)
+        time.sleep(0.05)
+        return sales
+
+    monkeypatch.setattr(main_module, "df", None)
+    monkeypatch.setattr(main_module, "load_sales", load_once)
+
+    def request_sales():
+        barrier.wait()
+        return main_module.local_sales()
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(lambda _: request_sales(), range(8)))
+
+    assert results == [sales] * 8
+    assert len(calls) == 1
+
+
+def test_unfiltered_dataframe_is_not_copied(monkeypatch):
+    import pandas as pd
+
+    sales = pd.DataFrame({"order_id": ["1"]})
+    monkeypatch.setattr(main_module, "source_dataframe", lambda _source: sales)
+
+    assert main_module.filtered() is sales
 
 
 def test_overview_returns_dataset_metrics():
@@ -271,6 +367,90 @@ def test_csv_upload_refreshes_all_analysis_endpoints():
     assert sum(item["customers"] for item in responses["category_segments"].json()) == 2
     assert len(responses["category_customers"].json()) == 2
     assert responses["invalid_quarter"].status_code == 400
+
+
+def test_private_blob_upload_streams_files_and_deletes_temporary_blobs(monkeypatch):
+    csv_data = (
+        "Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country\n"
+        "1001,P1,WHITE HANGING HEART T-LIGHT HOLDER,2,2024-01-15,10,101,United Kingdom\n"
+    ).encode()
+    deleted_paths = []
+    streamed_paths = []
+    blob_size = {"value": len(csv_data)}
+
+    class BlobError(Exception):
+        pass
+
+    class BlobNotFoundError(BlobError):
+        pass
+
+    class BlobCredentialsError(BlobError):
+        pass
+
+    class Download:
+        metadata = SimpleNamespace(size=blob_size["value"])
+
+        async def __aiter__(self):
+            yield csv_data
+
+    @asynccontextmanager
+    async def stream_blob(pathname, access):
+        assert pathname == "uploads/123e4567-e89b-12d3-a456-426614174000/retail.csv"
+        assert access == "private"
+        streamed_paths.append(pathname)
+        yield Download()
+
+    async def delete_blob(pathnames):
+        deleted_paths.extend(pathnames)
+
+    async def head_blob(pathname):
+        assert pathname == "uploads/123e4567-e89b-12d3-a456-426614174000/retail.csv"
+        return SimpleNamespace(size=blob_size["value"])
+
+    fake_blob = SimpleNamespace(
+        stream_blob=stream_blob,
+        delete_blob=delete_blob,
+        head_blob=head_blob,
+        BlobError=BlobError,
+        BlobNotFoundError=BlobNotFoundError,
+        BlobCredentialsError=BlobCredentialsError,
+    )
+    monkeypatch.setitem(sys.modules, "vercel", SimpleNamespace(blob=fake_blob))
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/upload-from-blob",
+            json={
+                "files": [{
+                    "pathname": "uploads/123e4567-e89b-12d3-a456-426614174000/retail.csv",
+                    "filename": "retail.csv",
+                }],
+            },
+        )
+        invalid_path = client.post(
+            "/api/upload-from-blob",
+            json={"files": [{"pathname": "uploads/../retail.csv", "filename": "retail.csv"}]},
+        )
+        blob_size["value"] = 256 * 1024 * 1024 + 1
+        oversized = client.post(
+            "/api/upload-from-blob",
+            json={
+                "files": [{
+                    "pathname": "uploads/123e4567-e89b-12d3-a456-426614174000/retail.csv",
+                    "filename": "retail.csv",
+                }],
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["rows"] == 1
+    assert invalid_path.status_code == 400
+    assert oversized.status_code == 413
+    assert len(streamed_paths) == 1
+    assert deleted_paths == [
+        "uploads/123e4567-e89b-12d3-a456-426614174000/retail.csv",
+        "uploads/123e4567-e89b-12d3-a456-426614174000/retail.csv",
+    ]
 
 
 def test_olist_related_files_upload_as_bundle_and_zip():
