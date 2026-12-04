@@ -161,7 +161,7 @@ function App() {
   const [data, setData] = useState(EMPTY_DASHBOARD_DATA);
   const [region, setRegion] = useState('All');
   const [category, setCategory] = useState('All');
-  const [dataSource, setDataSource] = useState('local');
+  const [dataSource, setDataSource] = useState(() => readSetting('source', ['local', 'duckdb', 'snowflake'], 'local'));
   const [period, setPeriod] = useState('All');
   const [periodRange, setPeriodRange] = useState(null);
   const [grain, setGrain] = useState('month');
@@ -169,6 +169,8 @@ function App() {
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState('');
   const [mode, setMode] = useState('demo');
+  const [connectionInfo, setConnectionInfo] = useState(null);
+  const [datasetInfo, setDatasetInfo] = useState(null);
   const [uploadMessage, setUploadMessage] = useState(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const sectionIds = ['overview', 'products', 'customers', 'forecast', 'data', 'insights', 'settings'];
@@ -195,7 +197,7 @@ function App() {
 
     try {
       const [
-        overview, trend, products, regions, categories, segments, rfm, forecast, comparison, filters, health,
+        overview, trend, products, regions, categories, segments, rfm, forecast, comparison, filters, health, datasetInfo,
       ] = await Promise.all([
         fetchJson(`/overview?${common}`),
         fetchJson(`/revenue-trend?${common}&grain=${encodeURIComponent(grain)}`),
@@ -208,11 +210,14 @@ function App() {
         fetchJson(`/forecast-comparison?${common}&horizon=6`),
         fetchJson(`/filters?${common}&grain=${encodeURIComponent(grain)}`),
         fetchJson(`/health?source=${encodeURIComponent(dataSource)}`),
+        fetchJson(`/dataset-info?source=${encodeURIComponent(dataSource)}`),
       ]);
 
       if (request !== requestId.current) return;
       setData({ overview, trend, products, regions, categories, segments, rfm, forecast, comparison, filters });
       setMode(health.mode);
+      setConnectionInfo(health);
+      setDatasetInfo(datasetInfo);
     } catch (requestError) {
       if (request === requestId.current) {
         setError(`Could not load dashboard data: ${requestError.message}`);
@@ -230,7 +235,8 @@ function App() {
     localStorage.setItem(`${SETTINGS_KEY}.theme`, theme);
     localStorage.setItem(`${SETTINGS_KEY}.accent`, accent);
     localStorage.setItem(`${SETTINGS_KEY}.density`, density);
-  }, [theme, accent, density]);
+    localStorage.setItem(`${SETTINGS_KEY}.source`, dataSource);
+  }, [theme, accent, density, dataSource]);
 
   useEffect(() => {
     const handleHistoryNavigation = () => {
@@ -340,6 +346,8 @@ function App() {
     const source = event.target.value;
     setDataSource(source);
     setData(EMPTY_DASHBOARD_DATA);
+    setConnectionInfo(null);
+    setDatasetInfo(null);
     setError('');
     setLoading(true);
   }
@@ -408,7 +416,11 @@ function App() {
           <div className="livecard">
             <div className="livehead"><span className="live-dot" /> SYSTEM STATUS</div>
             <b>{error ? 'Analytics needs attention' : 'Analytics operational'}</b>
-            <small>Data source: {dataSource === 'snowflake' ? 'Snowflake' : mode === 'uci_dataset' ? 'UCI Online Retail II' : 'Uploaded dataset'}</small>
+            <small>Data source: {dataSource === 'snowflake'
+              ? 'Snowflake'
+              : dataSource === 'duckdb'
+                ? `${connectionInfo?.connected ? 'DuckDB connected' : 'DuckDB'}${connectionInfo?.database ? ` · ${connectionInfo.database}` : ''}`
+                : mode === 'uci_dataset' ? 'UCI Online Retail II' : 'Uploaded dataset'}</small>
           </div>
           <div className="user">
             <div className="avatar">SA</div>
@@ -430,11 +442,16 @@ function App() {
               <span className="sr-only">Dashboard data source</span>
               <select value={dataSource} onChange={changeDataSource} disabled={loading || uploading} aria-label="Dashboard data source">
                 <option value="local">Local dataset</option>
+                <option value="duckdb">DuckDB (Local)</option>
                 <option value="snowflake">Snowflake</option>
               </select>
             </label>
-            <span className={`mode ${dataSource === 'snowflake' || mode === 'uci_dataset' ? 'cloud' : 'demo'}`}>
-              <span /> {dataSource === 'snowflake' ? 'SNOWFLAKE' : mode === 'uci_dataset' ? 'UCI ONLINE RETAIL II' : 'UPLOADED DATA'}
+            <span className={`mode ${dataSource !== 'local' || mode === 'uci_dataset' ? 'cloud' : 'demo'}`}>
+              <span /> {dataSource === 'snowflake'
+                ? 'SNOWFLAKE'
+                : dataSource === 'duckdb'
+                  ? connectionInfo?.connected ? `DUCKDB · ${connectionInfo.database}` : 'DUCKDB'
+                  : mode === 'uci_dataset' ? 'UCI ONLINE RETAIL II' : 'UPLOADED DATA'}
             </span>
             <button
               className={`iconbtn ${loading ? 'is-loading' : ''}`}
@@ -592,7 +609,7 @@ function App() {
                 <section className="footnote">
                   <span><Activity size={14} /> {error ? 'Analytics connection issue' : 'Analytics engine operational'}</span>
                   <span><Database size={14} /> {data.overview.orders.toLocaleString()} orders analyzed</span>
-                  <span><Cloud size={14} /> {mode === 'demo' ? 'Local demo data' : mode === 'snowflake' ? 'Snowflake configured' : 'Uploaded dataset'}</span>
+                  <span><Cloud size={14} /> {mode === 'duckdb' ? `DuckDB · ${connectionInfo?.database || 'connection unavailable'}` : mode === 'demo' ? 'Local demo data' : mode === 'snowflake' ? 'Snowflake configured' : 'Uploaded dataset'}</span>
                 </section>
               </>
             )}
@@ -894,6 +911,11 @@ function App() {
                 <div className="importcopy">
                   <h2>Data management <InfoTip term="Data management" /></h2>
                   <p>The active dataset is <b>{data.filters?.dataset_name || (mode === 'uci_dataset' ? 'UCI Online Retail II' : 'Uploaded sales dataset')}</b>. Upload one or more related CSV/XLSX files, or a ZIP archive, to replace the Local dataset; upload switches the dashboard to Local. Olist order, item, product, customer and category tables are joined automatically. Missing product categories are inferred; supplied category columns are retained.</p>
+                  {dataSource === 'duckdb' && connectionInfo?.connected && datasetInfo && (
+                    <small role="status">
+                      Connected to {connectionInfo.database} · {Number(datasetInfo.loaded_rows || 0).toLocaleString()} rows · {Number(datasetInfo.customers || 0).toLocaleString()} customers · {Number(datasetInfo.products || 0).toLocaleString()} products · {datasetInfo.date_min} to {datasetInfo.date_max}
+                    </small>
+                  )}
                   {uploadMessage && <small className={`uploadmsg ${uploadMessage.type}`} role="status">{uploadMessage.text}</small>}
                 </div>
                 <label className={`uploadbtn ${uploading ? 'disabled' : ''}`}>

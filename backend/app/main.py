@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -10,9 +12,16 @@ from pathlib import Path
 from .data import load_sales, normalize, normalize_olist_tables, dataset_info, DATASET_NAME
 from .config import APP_MODE
 from .forecasting import compare_monthly_models
+from .duckdb_service import duckdb_service
 from .snowflake_service import load_sales_from_snowflake, test_connection
 
-app = FastAPI(title="Enterprise Sales Intelligence API", version="1.1.0", description="UCI Online Retail II sales analytics, customer intelligence and forecasting")
+@asynccontextmanager
+async def lifespan(_app):
+    duckdb_service.ensure_initialized()
+    yield
+
+
+app = FastAPI(title="Enterprise Sales Intelligence API", version="1.1.0", description="UCI Online Retail II sales analytics, customer intelligence and forecasting", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$", allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 df = load_sales()
 CURRENT_DATASET_NAME = DATASET_NAME
@@ -30,12 +39,47 @@ def _quarter_bounds(quarter):
 def source_dataframe(source="local"):
     if source == "local":
         return df
+    if source == "duckdb":
+        try:
+            return duckdb_service.sales()
+        except Exception as exc:
+            raise HTTPException(503, f"Could not load DuckDB sales data: {exc}") from exc
     if source != "snowflake":
-        raise HTTPException(400, "Source must be local or snowflake.")
+        raise HTTPException(400, "Source must be local, duckdb, or snowflake.")
     try:
         return load_sales_from_snowflake()
     except Exception as exc:
         raise HTTPException(503, f"Could not load Snowflake sales data: {exc}") from exc
+
+
+def _duckdb_filter(start=None, end=None, region=None, category=None, quarter=None):
+    clauses = ["TRUE"]
+    parameters = []
+    bounds = _quarter_bounds(quarter)
+    if bounds:
+        clauses.extend(["order_date >= ?", "order_date < ?"])
+        parameters.extend(bounds)
+    if start:
+        clauses.append("order_date >= ?")
+        parameters.append(pd.to_datetime(start))
+    if end:
+        clauses.append("order_date < ?")
+        parameters.append(pd.to_datetime(end) + pd.Timedelta(days=1))
+    if region and region != "All":
+        clauses.append("region = ?")
+        parameters.append(region)
+    if category and category != "All":
+        clauses.append("category = ?")
+        parameters.append(category)
+    return " AND ".join(clauses), parameters
+
+
+def _duckdb_query(sql, start=None, end=None, region=None, category=None, quarter=None):
+    where, filter_parameters = _duckdb_filter(start, end, region, category, quarter)
+    try:
+        return duckdb_service.query_df(sql.format(where=where), filter_parameters)
+    except Exception as exc:
+        raise HTTPException(503, f"DuckDB analytics query failed: {exc}") from exc
 
 
 def filtered(start=None, end=None, region=None, category=None, quarter=None, source="local"):
@@ -102,6 +146,22 @@ def _read_upload_frames(filename, content):
 
 @app.get("/api/health")
 def health(source: str = "local"):
+    if source == "duckdb":
+        try:
+            status = duckdb_service.status()
+        except Exception as exc:
+            raise HTTPException(503, f"Could not connect to DuckDB: {exc}") from exc
+        return {
+            "status": "healthy",
+            "source": source,
+            "mode": "duckdb",
+            "rows": status["rows"],
+            "dataset": "UCI Online Retail II",
+            "database": status["database"],
+            "database_path": status["path"],
+            "connected": status["connected"],
+            "currency": "GBP",
+        }
     sales = source_dataframe(source)
     if source == "snowflake":
         mode = "snowflake"
@@ -121,6 +181,11 @@ def health(source: str = "local"):
 
 @app.get("/api/dataset-info")
 def get_dataset_info(source: str = "local"):
+    if source == "duckdb":
+        try:
+            return duckdb_service.dataset_info()
+        except Exception as exc:
+            raise HTTPException(503, f"Could not read DuckDB dataset information: {exc}") from exc
     sales = source_dataframe(source)
     info = dataset_info(sales)
     info["dataset_name"] = (
@@ -133,6 +198,76 @@ def get_dataset_info(source: str = "local"):
 def filters(grain: str = "month", source: str = "local"):
     if grain not in {"week", "month", "quarter"}:
         raise HTTPException(400, "Grain must be week, month, or quarter.")
+    if source == "duckdb":
+        try:
+            dimensions = duckdb_service.query_df(
+                """
+                SELECT DISTINCT region, category FROM sales_transactions
+                ORDER BY region, category
+                """
+            )
+            bounds = duckdb_service.execute(
+                "SELECT MIN(order_date), MAX(order_date) FROM sales_transactions"
+            )[0]
+            period_frequency = {"week": "week", "month": "month", "quarter": "quarter"}[grain]
+            periods = duckdb_service.query_df(
+                f"""
+                SELECT DISTINCT DATE_TRUNC('{period_frequency}', order_date)::DATE AS period
+                FROM sales_transactions
+                ORDER BY period DESC
+                """
+            )["period"]
+            quarters = duckdb_service.query_df(
+                """
+                SELECT DISTINCT DATE_TRUNC('quarter', order_date)::DATE AS period
+                FROM sales_transactions
+                ORDER BY period DESC
+                """
+            )["period"]
+        except Exception as exc:
+            raise HTTPException(503, f"Could not query DuckDB filters: {exc}") from exc
+
+        period_options = []
+        pandas_frequency = {"week": "W-SUN", "month": "M", "quarter": "Q-DEC"}[grain]
+        for value in periods:
+            period = pd.Timestamp(value).to_period(pandas_frequency)
+            start_time = period.start_time
+            end_time = period.end_time
+            if grain == "week":
+                option_value = str(start_time.date())
+                label = f"Week of {start_time.strftime('%b %d, %Y')}"
+            elif grain == "quarter":
+                option_value = f"{period.year}-Q{period.quarter}"
+                label = f"Q{period.quarter} {period.year}"
+            else:
+                option_value = period.strftime("%Y-%m")
+                label = period.strftime("%b %Y")
+            period_options.append({
+                "value": option_value,
+                "label": label,
+                "start": str(start_time.date()),
+                "end": str(end_time.date()),
+            })
+        quarter_options = []
+        for value in quarters:
+            period = pd.Timestamp(value).to_period("Q-DEC")
+            quarter_options.append({
+                "value": f"{period.year}-Q{period.quarter}",
+                "label": f"Q{period.quarter} {period.year}",
+                "start": str(period.start_time.date()),
+                "end": str(period.end_time.date()),
+            })
+        return {
+            "regions": ["All"] + sorted(dimensions.region.dropna().astype(str).unique().tolist()),
+            "categories": ["All"] + sorted(dimensions.category.dropna().astype(str).unique().tolist()),
+            "grain": grain,
+            "source": source,
+            "periods": period_options,
+            "quarters": quarter_options,
+            "min_date": str(pd.Timestamp(bounds[0]).date()),
+            "max_date": str(pd.Timestamp(bounds[1]).date()),
+            "dataset_name": "UCI Online Retail II",
+        }
     sales = source_dataframe(source)
     quarters = sorted(sales.order_date.dt.to_period("Q").dropna().unique(), reverse=True)
     period_frequency = {"week": "W-SUN", "month": "M", "quarter": "Q-DEC"}[grain]
@@ -176,6 +311,42 @@ def filters(grain: str = "month", source: str = "local"):
 
 @app.get("/api/overview")
 def overview(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, source: str = "local"):
+    if source == "duckdb":
+        result = _duckdb_query(
+            """
+            SELECT COALESCE(SUM(revenue), 0) AS revenue,
+                   COUNT(DISTINCT order_id) FILTER (WHERE quantity > 0) AS orders,
+                   COUNT(DISTINCT customer_id) FILTER (WHERE quantity > 0) AS customers,
+                   COALESCE(SUM(quantity), 0) AS units_sold,
+                   -COALESCE(SUM(revenue) FILTER (WHERE quantity < 0), 0) AS returns_value
+            FROM sales_transactions WHERE {where}
+            """,
+            start, end, region, category, quarter,
+        ).iloc[0]
+        previous_revenue = 0
+        if start and end:
+            previous_start = (
+                pd.to_datetime(start)
+                - pd.Timedelta(days=(pd.to_datetime(end) - pd.to_datetime(start)).days + 1)
+            ).strftime("%Y-%m-%d")
+            previous = _duckdb_query(
+                "SELECT COALESCE(SUM(revenue), 0) AS revenue FROM sales_transactions WHERE {where}",
+                previous_start, start, region, category, quarter,
+            )
+            previous_revenue = float(previous.iloc[0].revenue)
+        revenue = float(result.revenue)
+        orders = int(result.orders)
+        return {
+            "revenue": money(revenue),
+            "orders": orders,
+            "customers": int(result.customers),
+            "average_order_value": money(revenue / max(orders, 1)),
+            "revenue_change_pct": round((revenue - previous_revenue) / abs(previous_revenue) * 100, 2) if previous_revenue else None,
+            "gross_margin_pct": None,
+            "units_sold": int(result.units_sold),
+            "currency": "GBP",
+            "returns_value": money(result.returns_value),
+        }
     x = filtered(start, end, region, category, quarter, source)
     positive = x[x.quantity > 0]
     prev = filtered((pd.to_datetime(start) - pd.Timedelta(days=(pd.to_datetime(end) - pd.to_datetime(start)).days + 1)).strftime("%Y-%m-%d") if start and end else None, start, region, category, quarter, source) if start and end else x.iloc[0:0]
@@ -194,6 +365,49 @@ def overview(start: str | None = None, end: str | None = None, region: str | Non
 def revenue_trend(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, grain: str = "month", quarter: str | None = None, source: str = "local"):
     if grain not in {"week", "month", "quarter"}:
         raise HTTPException(400, "Grain must be week, month, or quarter.")
+    if source == "duckdb":
+        period_expression = (
+            "DATE_TRUNC('week', order_date) + INTERVAL 6 DAY"
+            if grain == "week"
+            else f"DATE_TRUNC('{grain}', order_date)"
+        )
+        grouped = _duckdb_query(
+            f"""
+            SELECT ({period_expression})::DATE AS period,
+                   SUM(revenue) AS revenue,
+                   COUNT(DISTINCT order_id) FILTER (WHERE quantity > 0) AS orders,
+                   SUM(quantity) AS units
+            FROM sales_transactions WHERE {{where}}
+            GROUP BY period ORDER BY period
+            """,
+            start, end, region, category, quarter,
+        )
+        if grouped.empty:
+            return []
+        frequency = {"week": "W-SUN", "month": "MS", "quarter": "QS-JAN"}[grain]
+        grouped_by_period = {
+            pd.Timestamp(row.period): row
+            for row in grouped.itertuples()
+        }
+        periods = pd.date_range(
+            min(grouped_by_period),
+            max(grouped_by_period),
+            freq=frequency,
+        )
+        results = []
+        for period in periods:
+            row = grouped_by_period.get(period)
+            results.append({
+                "period": (
+                    f"{period.year}-Q{((period.month - 1) // 3) + 1}"
+                    if grain == "quarter"
+                    else period.strftime("%Y-%m" if grain == "month" else "%Y-%m-%d")
+                ),
+                "revenue": money(row.revenue) if row is not None else 0,
+                "orders": int(row.orders) if row is not None else 0,
+                "units": int(row.units) if row is not None else 0,
+            })
+        return results
     x = filtered(start, end, region, category, quarter, source).copy()
     x["sales_order_id"] = x.order_id.where(x.quantity > 0)
     freq = {"week": "W-SUN", "month": "MS", "quarter": "QE-DEC"}[grain]
@@ -205,6 +419,25 @@ def revenue_trend(start: str | None = None, end: str | None = None, region: str 
 
 @app.get("/api/products")
 def products(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, limit: int = 10, quarter: str | None = None, source: str = "local"):
+    if source == "duckdb":
+        result_limit = max(1, min(limit, 100000))
+        result = _duckdb_query(
+            f"""
+            SELECT product_name, category, SUM(revenue) AS revenue, SUM(quantity) AS units,
+                   COUNT(DISTINCT order_id) FILTER (WHERE quantity > 0) AS orders
+            FROM sales_transactions WHERE {{where}}
+            GROUP BY product_name, category
+            ORDER BY revenue DESC LIMIT {result_limit}
+            """,
+            start, end, region, category, quarter,
+        )
+        return [{
+            "product": str(row.product_name),
+            "category": str(row.category),
+            "revenue": money(row.revenue),
+            "units": int(row.units),
+            "orders": int(row.orders),
+        } for row in result.itertuples()]
     x = filtered(start, end, region, category, quarter, source).copy()
     x["sales_order_id"] = x.order_id.where(x.quantity > 0)
     g = x.groupby(["product_name", "category"], dropna=False).agg(revenue=("revenue", "sum"), units=("quantity", "sum"), orders=("sales_order_id", "nunique")).reset_index().sort_values("revenue", ascending=False).head(limit)
@@ -213,6 +446,29 @@ def products(start: str | None = None, end: str | None = None, region: str | Non
 
 @app.get("/api/regions")
 def regions(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, source: str = "local"):
+    if source == "duckdb":
+        result = _duckdb_query(
+            """
+            SELECT region, city, SUM(revenue) AS revenue,
+                   COUNT(DISTINCT order_id) FILTER (WHERE quantity > 0) AS orders,
+                   COUNT(DISTINCT customer_id) FILTER (WHERE quantity > 0) AS customers
+            FROM sales_transactions WHERE {where}
+            GROUP BY region, city ORDER BY revenue DESC
+            """,
+            start, end, region, category, quarter,
+        )
+        return [{
+            "region": str(row.region),
+            "city": str(row.city),
+            "location": (
+                f"{str(row.city).title()}, {row.region}"
+                if str(row.city).casefold() not in {"", "unknown", "nan", "none"}
+                else str(row.region)
+            ),
+            "revenue": money(row.revenue),
+            "orders": int(row.orders),
+            "customers": int(row.customers),
+        } for row in result.itertuples()]
     x = filtered(start, end, region, category, quarter, source).copy()
     if "city" not in x.columns:
         x["city"] = "Unknown"
@@ -248,7 +504,13 @@ def _rfm_frame(source=None):
     as_of = source.order_date.max() + pd.Timedelta(days=1)
     activity = purchases.groupby("customer_id").agg(last_purchase=("order_date", "max"), frequency=("order_id", "nunique")).reset_index()
     net_value = source.groupby("customer_id").revenue.sum().rename("monetary")
-    g = activity.join(net_value, on="customer_id")
+    return _score_rfm(activity.join(net_value, on="customer_id"), as_of)
+
+
+def _score_rfm(g, as_of):
+    if g.empty:
+        return pd.DataFrame(columns=["customer_id", "recency", "frequency", "monetary", "segment"])
+    g = g.copy()
     g["recency"] = (as_of - g.last_purchase).dt.days
     for col in ["frequency", "monetary"]:
         try:
@@ -268,20 +530,68 @@ def _rfm_frame(source=None):
     return g
 
 
+def _duckdb_rfm_frame(start=None, end=None, region=None, category=None, quarter=None):
+    metrics = _duckdb_query(
+        """
+        SELECT customer_id,
+               MAX(order_date) FILTER (WHERE quantity > 0) AS last_purchase,
+               COUNT(DISTINCT order_id) FILTER (WHERE quantity > 0) AS frequency,
+               SUM(revenue) AS monetary,
+               MAX(MAX(order_date)) OVER () AS source_max
+        FROM sales_transactions
+        WHERE {where} AND customer_id IS NOT NULL
+        GROUP BY customer_id
+        HAVING COUNT(DISTINCT order_id) FILTER (WHERE quantity > 0) > 0
+        """,
+        start, end, region, category, quarter,
+    )
+    if metrics.empty:
+        return _score_rfm(metrics, pd.Timestamp.now())
+    as_of = pd.Timestamp(metrics.source_max.iloc[0]) + pd.Timedelta(days=1)
+    return _score_rfm(metrics.drop(columns=["source_max"]), as_of)
+
+
 @app.get("/api/rfm")
 def rfm(limit: int = 100, start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, source: str = "local"):
-    g = _rfm_frame(filtered(start, end, region, category, quarter, source)).sort_values("monetary", ascending=False).head(max(1, min(limit, 100000)))
+    g = (
+        _duckdb_rfm_frame(start, end, region, category, quarter)
+        if source == "duckdb"
+        else _rfm_frame(filtered(start, end, region, category, quarter, source))
+    ).sort_values("monetary", ascending=False).head(max(1, min(limit, 100000)))
     return [{"customer_id": str(r.customer_id), "recency_days": int(r.recency), "frequency": int(r.frequency), "monetary": money(r.monetary), "segment": r.segment} for r in g.itertuples()]
 
 
 @app.get("/api/segments")
 def segments(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, source: str = "local"):
-    g = _rfm_frame(filtered(start, end, region, category, quarter, source)).groupby("segment").agg(customers=("customer_id", "count"), revenue=("monetary", "sum")).reset_index()
+    customer_metrics = (
+        _duckdb_rfm_frame(start, end, region, category, quarter)
+        if source == "duckdb"
+        else _rfm_frame(filtered(start, end, region, category, quarter, source))
+    )
+    g = customer_metrics.groupby("segment").agg(customers=("customer_id", "count"), revenue=("monetary", "sum")).reset_index()
     return [{"segment": r.segment, "customers": int(r.customers), "revenue": money(r.revenue)} for r in g.itertuples()]
 
 
 @app.get("/api/categories")
 def categories(start: str | None = None, end: str | None = None, region: str | None = None, category: str | None = None, quarter: str | None = None, source: str = "local"):
+    if source == "duckdb":
+        result = _duckdb_query(
+            """
+            SELECT category, SUM(revenue) AS revenue, SUM(quantity) AS units,
+                   COUNT(DISTINCT order_id) FILTER (WHERE quantity > 0) AS orders,
+                   COUNT(DISTINCT product_id) AS products
+            FROM sales_transactions WHERE {where}
+            GROUP BY category ORDER BY revenue DESC
+            """,
+            start, end, region, category, quarter,
+        )
+        return [{
+            "category": str(row.category),
+            "revenue": money(row.revenue),
+            "units": int(row.units),
+            "orders": int(row.orders),
+            "products": int(row.products),
+        } for row in result.itertuples()]
     x = filtered(start, end, region, category, quarter, source).copy()
     x["sales_order_id"] = x.order_id.where(x.quantity > 0)
     g = x.groupby("category").agg(
@@ -299,9 +609,26 @@ def forecast(horizon: int = 6, start: str | None = None, end: str | None = None,
         raise HTTPException(400, "Grain must be week, month, or quarter.")
     if quarter and quarter != "All":
         _, quarter_end = _quarter_bounds(quarter)
-        x = filtered(end=(quarter_end - pd.Timedelta(days=1)).strftime("%Y-%m-%d"), region=region, category=category, source=source)
+        end = (quarter_end - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        start = None
+        quarter = None
+    if source == "duckdb":
+        period_expression = {
+            "week": "DATE_TRUNC('week', order_date) + INTERVAL 6 DAY",
+            "month": "DATE_TRUNC('month', order_date)",
+            "quarter": "DATE_TRUNC('quarter', order_date + INTERVAL 1 MONTH) - INTERVAL 1 MONTH",
+        }[grain]
+        x = _duckdb_query(
+            f"""
+            SELECT ({period_expression})::DATE AS order_date,
+                   SUM(revenue) AS revenue
+            FROM sales_transactions WHERE {{where}}
+            GROUP BY order_date ORDER BY order_date
+            """,
+            start, end, region, category, quarter,
+        )
     else:
-        x = filtered(start, end, region, category, source=source)
+        x = filtered(start, end, region, category, quarter, source=source)
     frequency = {"week": "W-SUN", "month": "MS", "quarter": "QS-DEC"}[grain]
     x = x.set_index("order_date").resample(frequency).revenue.sum().reset_index()
     x.columns = ["ds", "y"]
@@ -334,14 +661,21 @@ def forecast_comparison(
 ):
     if quarter and quarter != "All":
         _, quarter_end = _quarter_bounds(quarter)
-        sales = filtered(
-            end=(quarter_end - pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
-            region=region,
-            category=category,
-            source=source,
+        end = (quarter_end - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        start = None
+        quarter = None
+    if source == "duckdb":
+        sales = _duckdb_query(
+            """
+            SELECT DATE_TRUNC('month', order_date)::DATE AS order_date,
+                   region, SUM(revenue) AS revenue
+            FROM sales_transactions WHERE {where}
+            GROUP BY order_date, region ORDER BY region, order_date
+            """,
+            start, end, region, category, quarter,
         )
     else:
-        sales = filtered(start, end, region, category, source=source)
+        sales = filtered(start, end, region, category, quarter, source=source)
     return compare_monthly_models(sales, horizon=horizon)
 
 
@@ -381,7 +715,11 @@ def export(source: str = "local"):
     buf = io.StringIO()
     source_dataframe(source).to_csv(buf, index=False)
     buf.seek(0)
-    filename = "snowflake_sales.csv" if source == "snowflake" else "local_sales.csv"
+    filename = (
+        "snowflake_sales.csv" if source == "snowflake"
+        else "duckdb_sales.csv" if source == "duckdb"
+        else "local_sales.csv"
+    )
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={filename}"})
 
 

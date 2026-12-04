@@ -77,6 +77,67 @@ def test_overview_returns_dataset_metrics():
     assert result["currency"] == "GBP"
 
 
+def test_duckdb_source_uses_initialized_database_for_dashboard_analytics():
+    with TestClient(app) as client:
+        health = client.get("/api/health", params={"source": "duckdb"})
+        info = client.get("/api/dataset-info", params={"source": "duckdb"})
+        local_overview = client.get("/api/overview", params={"source": "local"}).json()
+        overview = client.get("/api/overview", params={"source": "duckdb"}).json()
+        local_filters = client.get("/api/filters", params={"source": "local"}).json()
+        trend = client.get("/api/revenue-trend", params={"source": "duckdb"}).json()
+        quarterly_trend = client.get(
+            "/api/revenue-trend",
+            params={"source": "duckdb", "grain": "quarter"},
+        ).json()
+        weekly_trend = client.get(
+            "/api/revenue-trend",
+            params={"source": "duckdb", "grain": "week"},
+        ).json()
+        products = client.get("/api/products", params={"source": "duckdb", "limit": 5}).json()
+        local_products = client.get("/api/products", params={"source": "local", "limit": 5}).json()
+        regions = client.get("/api/regions", params={"source": "duckdb"}).json()
+        categories = client.get("/api/categories", params={"source": "duckdb"}).json()
+        segments = client.get("/api/segments", params={"source": "duckdb"}).json()
+        customers = client.get("/api/rfm", params={"source": "duckdb", "limit": 5}).json()
+        forecast = client.get("/api/forecast", params={"source": "duckdb"}).json()
+        forecast_comparison = client.get(
+            "/api/forecast-comparison",
+            params={"source": "duckdb", "horizon": 2},
+        ).json()
+        filtered = client.get(
+            "/api/overview",
+            params={"source": "duckdb", "region": "United Kingdom", "start": "2010-01-01", "end": "2010-01-31"},
+        ).json()
+        filters = client.get("/api/filters", params={"source": "duckdb"}).json()
+
+    assert health.status_code == 200
+    assert health.json()["connected"] is True
+    assert health.json()["database"] == "sales_intelligence.duckdb"
+    assert health.json()["rows"] == info.json()["loaded_rows"]
+    assert info.json()["source_file"] == "uci_online_retail_ii_normalized.csv"
+    assert filters["categories"] == local_filters["categories"]
+    assert overview["revenue"] == local_overview["revenue"]
+    assert overview["orders"] == local_overview["orders"]
+    assert overview["customers"] == local_overview["customers"]
+    assert overview["average_order_value"] == local_overview["average_order_value"]
+    assert trend and abs(sum(row["revenue"] for row in trend) - overview["revenue"]) <= 0.02
+    assert quarterly_trend and abs(sum(row["revenue"] for row in quarterly_trend) - overview["revenue"]) <= 0.02
+    assert weekly_trend and abs(sum(row["revenue"] for row in weekly_trend) - overview["revenue"]) <= 0.02
+    assert products and sum(row["revenue"] for row in products) <= overview["revenue"]
+    assert products == local_products
+    assert all(product["category"].casefold() != "unclassified" for product in products)
+    assert regions and abs(sum(row["revenue"] for row in regions) - overview["revenue"]) <= 0.02
+    assert categories and abs(sum(row["revenue"] for row in categories) - overview["revenue"]) <= 0.02
+    assert segments and abs(sum(row["revenue"] for row in segments) - overview["revenue"]) <= 0.02
+    assert customers and all(row["frequency"] > 0 for row in customers)
+    assert len(forecast) == 6
+    assert forecast_comparison["frequency"] == "month"
+    assert len(forecast_comparison["forecast"]) == 2
+    assert filtered["revenue"] > 0
+    assert filters["source"] == "duckdb"
+    assert filters["dataset_name"] == "UCI Online Retail II"
+
+
 def test_revenue_trend_returns_monthly_results():
     with TestClient(app) as client:
         response = client.get("/api/revenue-trend")
@@ -374,7 +435,7 @@ def test_unknown_dashboard_data_source_is_rejected():
         response = client.get("/api/overview", params={"source": "unknown"})
 
     assert response.status_code == 400
-    assert response.json()["detail"] == "Source must be local or snowflake."
+    assert response.json()["detail"] == "Source must be local, duckdb, or snowflake."
 
 
 def test_snowflake_loader_normalizes_raw_table_columns(monkeypatch):

@@ -80,6 +80,7 @@ The normalized CSV cache is generated locally on first launch and makes subseque
 - Weekly, monthly, and quarterly trend and forecast intervals
 - Normalized CSV export
 - Selectable Local or Snowflake dashboard data source; filters and analytics work with either source
+- DuckDB-backed UCI analytics using `backend/data/sales_intelligence.duckdb`; Snowflake remains available as a separate source
 - Snowflake SQL setup, analytics views and dbt staging model examples
 
 ## Snowflake setup
@@ -101,6 +102,18 @@ Then upload `backend/data/uci_online_retail_ii_normalized.csv` to an internal Sn
 
 Select **Snowflake** in the dashboard data-source selector to use rows from `SALES_INTELLIGENCE.RAW.SALES_TRANSACTIONS`. The backend caches the loaded rows in memory for up to five minutes; the dashboard refresh button reloads them from Snowflake. If Snowflake is unavailable or the table has no data, the dashboard reports the error rather than silently switching to local data. Uploading a file replaces the Local dataset and switches the selector back to Local.
 
+## DuckDB setup
+
+DuckDB is installed with the backend dependencies. On backend startup, the application checks `backend/data/sales_intelligence.duckdb` and its `sales_transactions` table. If the table is missing, it imports the existing `backend/data/uci_online_retail_ii_normalized.csv` once; subsequent startups reuse the database and validate its schema and contents without reloading the CSV. Dashboard analytics for **DuckDB (Local)** run against that database. The selected source is saved in browser local storage.
+
+The database file is generated locally and excluded from Git. To install or refresh backend dependencies manually:
+
+```powershell
+.\backend\.venv\Scripts\python.exe -m pip install -r .\backend\requirements.txt
+```
+
+The source selector retains **Local dataset** for uploads, alongside **DuckDB (Local)** and **Snowflake**. DuckDB status and dataset details are shown in the existing dashboard.
+
 ## Important implementation status
 
-The dashboard defaults to the local normalized UCI dataset and can also load the Snowflake raw sales table as its selected source. Dashboard filters and metrics are calculated by the backend from the selected dataset; the Snowflake analytical views and dbt models are available for warehouse-side analysis but are not currently queried directly by the dashboard. The Forecast section keeps a transparent Linear Regression baseline and compares it with Prophet and XGBoost on a chronological monthly holdout; the lowest holdout RMSE is highlighted. At least 18 monthly periods are required for that model comparison. The UCI source does not include product categories, so missing categories are inferred heuristically from product descriptions; uploaded category values are retained. Gross margin analysis still requires cost reference data.
+The dashboard defaults to the local normalized UCI dataset and can also use its DuckDB database or the Snowflake raw sales table. Local and Snowflake analytics continue using the existing backend behavior; DuckDB dashboard aggregates are queried in SQL, with the monthly summary passed to the existing forecast models. The Snowflake analytical views and dbt models are available for warehouse-side analysis but are not queried directly by the dashboard. The Forecast section keeps a transparent Linear Regression baseline and compares it with Prophet and XGBoost on a chronological monthly holdout; the lowest holdout RMSE is highlighted. At least 18 monthly periods are required for that model comparison. The UCI source does not include product categories, so missing categories are inferred heuristically from product descriptions; uploaded category values are retained. Gross margin analysis still requires cost reference data.
